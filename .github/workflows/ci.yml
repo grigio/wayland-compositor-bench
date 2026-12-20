@@ -67,6 +67,26 @@ jobs:
           name: wayland-compositor-bench-linux-x86_64
           path: target/release/wayland-compositor-bench
 
+  freebsd:
+    # FreeBSD support is developed against 16.0-CURRENT; the VM action only
+    # publishes stable 15.x images, which share the libc/ABI layout used by the
+    # backend. Build and run the headless tests to catch regressions early.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Lint, test and build on FreeBSD
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15"
+          copyback: false
+          prepare: |
+            pkg install -y rust gtk4 libdrm pkgconf
+          run: |
+            cargo clippy --all-targets --locked -- -D warnings
+            cargo test --locked
+            cargo build --release --locked
+
   msrv:
     # Keep the declared floor honest: gtk4-rs moves its own MSRV, so a
     # dependency bump can silently raise ours.
@@ -189,7 +209,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [versions, build, msrv, audit, package, deb, nix]
+    needs: [versions, build, freebsd, msrv, audit, package, deb, nix]
     runs-on: ubuntu-latest
     permissions:
       contents: write

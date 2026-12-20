@@ -257,20 +257,71 @@ fn set(labels: &Labels, key: &str, text: &str) {
 /// What sits behind the Performance mode row: `set()` would overwrite the
 /// tooltip with the value, so the extra detail is re-applied after each update.
 fn performance_tip() -> String {
-    let mut tip = String::from("ACPI platform profile");
-    if let Some(g) = sysinfo::cpu_governor() {
-        tip.push_str(&format!("\nCPU governor: {g}"));
+    #[cfg(target_os = "linux")]
+    {
+        let mut tip = String::from("ACPI platform profile");
+        if let Some(g) = sysinfo::cpu_governor() {
+            tip.push_str(&format!("\nCPU governor: {g}"));
+        }
+        let choices = sysinfo::performance_mode_choices();
+        if !choices.is_empty() {
+            tip.push_str(&format!("\navailable profiles: {choices}"));
+        }
+        tip
     }
-    let choices = sysinfo::performance_mode_choices();
-    if !choices.is_empty() {
-        tip.push_str(&format!("\navailable profiles: {choices}"));
+    #[cfg(target_os = "freebsd")]
+    {
+        let mut tip = String::from("FreeBSD CPU power settings");
+        if let Some(g) = sysinfo::cpu_governor() {
+            tip.push_str(&format!("\nCPU frequency driver: {g}"));
+        }
+        if let Some(e) = sysinfo::energy_preference() {
+            tip.push_str(&format!("\nEPP: {e}"));
+        }
+        let choices = sysinfo::performance_mode_choices();
+        if !choices.is_empty() {
+            tip.push_str(&format!("\navailable profiles: {choices}"));
+        }
+        tip
     }
-    tip
 }
 
 fn set_performance_tip(labels: &Labels, tip: &str) {
     if let Some(l) = labels.get("Performance mode") {
         l.set_tooltip_text(Some(tip));
+    }
+}
+
+/// Linux keeps its original placeholder when the DRM fdinfo counters are not
+/// readable; FreeBSD has no fdinfo interface at all, so say so.
+#[cfg(target_os = "linux")]
+fn gpu_unavailable() -> &'static str {
+    "…"
+}
+
+#[cfg(target_os = "freebsd")]
+fn gpu_unavailable() -> &'static str {
+    "n/a (no fdinfo on FreeBSD)"
+}
+
+/// Pressure label: Linux keeps the zero-filled fallback it always displayed
+/// while PSI files are missing; FreeBSD has no PSI interface and must not show
+/// false zeros.
+#[cfg(target_os = "linux")]
+fn psi_label() -> String {
+    let ps = sysinfo::psi_max("cpu.pressure").unwrap_or((0.0, 0.0));
+    let pm = sysinfo::psi_max("memory.pressure").unwrap_or((0.0, 0.0));
+    format!("cpu {:.1}% / mem {:.1}% (avg10)", ps.0, pm.0)
+}
+
+#[cfg(target_os = "freebsd")]
+fn psi_label() -> String {
+    match (
+        sysinfo::psi_max("cpu.pressure"),
+        sysinfo::psi_max("memory.pressure"),
+    ) {
+        (Some(ps), Some(pm)) => format!("cpu {:.1}% / mem {:.1}% (avg10)", ps.0, pm.0),
+        _ => "n/a (no PSI on FreeBSD)".into(),
     }
 }
 
@@ -568,28 +619,46 @@ fn check(opts: &cli::Options) -> glib::ExitCode {
         "  wayland display  {}",
         std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "unset".into())
     );
-    println!(
-        "  cgroup           {} ({})",
-        proc::cgroup_paths(),
-        proc::cgroup_label()
-    );
-    let cg_readable = proc::session_cgroups().iter().all(|cg| {
-        ["memory.current", "memory.stat", "cpu.stat", "cgroup.procs"]
-            .iter()
-            .all(|f| proc::read(&cg.join(f).to_string_lossy()).is_some())
-    });
-    if !cg_readable {
-        warn.push(format!(
-            "no readable cgroup v2 counters at {}: session RAM/CPU are unavailable (cgroup v1 or \
-             no session scope)",
-            proc::cgroup_paths()
-        ));
-    } else if !proc::cgroup_exact() {
-        warn.push(
-            "no session scope: the user slice also contains other sessions, so RAM and CPU are \
-             not this session's"
-                .into(),
+    #[cfg(target_os = "linux")]
+    {
+        println!(
+            "  cgroup           {} ({})",
+            proc::cgroup_paths(),
+            proc::cgroup_label()
         );
+        let cg_readable = proc::session_cgroups().iter().all(|cg| {
+            ["memory.current", "memory.stat", "cpu.stat", "cgroup.procs"]
+                .iter()
+                .all(|f| proc::read(&cg.join(f).to_string_lossy()).is_some())
+        });
+        if !cg_readable {
+            warn.push(format!(
+                "no readable cgroup v2 counters at {}: session RAM/CPU are unavailable (cgroup v1 \
+                 or no session scope)",
+                proc::cgroup_paths()
+            ));
+        } else if !proc::cgroup_exact() {
+            warn.push(
+                "no session scope: the user slice also contains other sessions, so RAM and CPU \
+                 are not this session's"
+                    .into(),
+            );
+        }
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        println!(
+            "  session          {} ({})",
+            proc::cgroup_paths(),
+            proc::cgroup_label()
+        );
+        if !proc::cgroup_exact() || !proc::session_pids().contains(&std::process::id()) {
+            warn.push(format!(
+                "KERN_PROC_SESSION did not return this process: session RAM/CPU are unavailable \
+                 ({})",
+                proc::cgroup_paths()
+            ));
+        }
     }
     match &comp {
         Some(c) => {
@@ -616,18 +685,32 @@ fn check(opts: &cli::Options) -> glib::ExitCode {
                 println!("  config hash      {hash}");
             }
             if proc::pss_kb(c.pid) == 0 {
+                #[cfg(target_os = "linux")]
                 warn.push(format!(
                     "/proc/{}/smaps_rollup is unreadable: compositor PSS will be 0 (hidepid or \
                      permissions)",
                     c.pid
                 ));
+                #[cfg(target_os = "freebsd")]
+                warn.push(format!(
+                    "kinfo_getvmmap for pid {} is unreadable: compositor PSS will be 0 \
+                     (permissions or process exited)",
+                    c.pid
+                ));
             }
             let tasks = proc::tasks(c.pid);
+            #[cfg(target_os = "linux")]
             if tasks.is_empty() || tasks.iter().all(|t| t.ns == 0) {
                 warn.push(
                     "schedstat is missing or zero: compositor CPU will be coarse or 0 (enable \
                      CONFIG_SCHEDSTATS)"
                         .into(),
+                );
+            }
+            #[cfg(target_os = "freebsd")]
+            if tasks.is_empty() {
+                warn.push(
+                    "per-thread KERN_PROC_PID is unreadable: compositor CPU will be 0".into(),
                 );
             }
         }
@@ -712,9 +795,16 @@ fn check(opts: &cli::Options) -> glib::ExitCode {
         if pkg { "yes" } else { "no" }
     );
     if !psys && !pkg {
+        #[cfg(target_os = "linux")]
         warn.push(
             "RAPL is root-only (0400). Add the udev rule from the README to read whole-machine \
              power without sudo"
+                .into(),
+        );
+        #[cfg(target_os = "freebsd")]
+        warn.push(
+            "RAPL is not exposed on FreeBSD: whole-machine power is null; battery draw is used \
+             when a battery is discharging"
                 .into(),
         );
     }
@@ -738,16 +828,25 @@ fn check(opts: &cli::Options) -> glib::ExitCode {
         env.gpu, env.gpu_driver, env.gpu_pci
     );
     println!("  mesa             {}", env.mesa);
+    #[cfg(target_os = "linux")]
     println!("  kernel           {}", env.kernel);
+    #[cfg(target_os = "freebsd")]
+    println!("  kernel           {}", sysinfo::kernel_label());
+    let governor: &str = if env.governor.is_empty() {
+        "?"
+    } else {
+        &env.governor
+    };
+    let epp: &str = if env.epp.is_empty() { "?" } else { &env.epp };
+    #[cfg(target_os = "linux")]
     println!(
         "  profile          {} (governor {}, epp {})",
-        env.profile,
-        if env.governor.is_empty() {
-            "?"
-        } else {
-            &env.governor
-        },
-        if env.epp.is_empty() { "?" } else { &env.epp }
+        env.profile, governor, epp
+    );
+    #[cfg(target_os = "freebsd")]
+    println!(
+        "  profile          {} (freq driver {}, epp hint {})",
+        env.profile, governor, epp
     );
     if let Some(t) = env.temp_c {
         println!("  package temp     {t:.0} °C");
@@ -762,9 +861,15 @@ fn check(opts: &cli::Options) -> glib::ExitCode {
         println!("  pressure         cpu + memory PSI");
     } else {
         println!("  pressure         unavailable");
+        #[cfg(target_os = "linux")]
         warn.push(
             "no cpu.pressure / memory.pressure: pressure stalls are unavailable (enable CONFIG_PSI \
              and use a cgroup v2 mount)"
+                .into(),
+        );
+        #[cfg(target_os = "freebsd")]
+        warn.push(
+            "PSI pressure stalls are not available on FreeBSD: the metric is reported as null"
                 .into(),
         );
     }
@@ -1383,14 +1488,7 @@ fn build_ui(app: &gtk::Application, opts: cli::Options, failed: Rc<Cell<bool>>) 
     }
     set(&labels, "Mesa", &sysinfo::mesa_version(comp_pid));
     set(&labels, "OS", &sysinfo::os_name());
-    set(
-        &labels,
-        "Kernel",
-        &format!(
-            "Linux {}",
-            sysinfo::read("/proc/sys/kernel/osrelease").unwrap_or_default()
-        ),
-    );
+    set(&labels, "Kernel", &sysinfo::kernel_label());
 
     // live info
     let comp_line = comp
@@ -1536,7 +1634,11 @@ fn build_ui(app: &gtk::Application, opts: cli::Options, failed: Rc<Cell<bool>>) 
         set(
             labels,
             "Peak memory (since login)",
-            &sysinfo::fmt_mib(proc::session_memory_peak_mib()),
+            &if proc::memory_peak_available() {
+                sysinfo::fmt_mib(proc::session_memory_peak_mib())
+            } else {
+                "n/a (no kernel high-water mark)".to_string()
+            },
         );
         if let Some(p) = comp_pid {
             set(
@@ -1551,15 +1653,11 @@ fn build_ui(app: &gtk::Application, opts: cli::Options, failed: Rc<Cell<bool>>) 
                     "GPU memory (compositor)",
                     &sysinfo::fmt_mib(gpu.resident as f64 / 1048576.0),
                 );
+            } else {
+                set(labels, "GPU memory (compositor)", gpu_unavailable());
             }
         }
-        let ps = sysinfo::psi_max("cpu.pressure").unwrap_or((0.0, 0.0));
-        let pm = sysinfo::psi_max("memory.pressure").unwrap_or((0.0, 0.0));
-        set(
-            labels,
-            "Pressure (cpu/mem)",
-            &format!("cpu {:.1}% / mem {:.1}% (avg10)", ps.0, pm.0),
-        );
+        set(labels, "Pressure (cpu/mem)", &psi_label());
         if let Some(t) = sysinfo::package_temp_c() {
             set(labels, "Package temp", &format!("{t:.0} °C"));
         }
@@ -1586,7 +1684,8 @@ fn build_ui(app: &gtk::Application, opts: cli::Options, failed: Rc<Cell<bool>>) 
         }
         let n = tick.get().wrapping_add(1);
         tick.set(n);
-        // cgroup counters are two small reads: refresh them every second.
+        // Session CPU and memory counters are cheap enough to refresh every
+        // second.
         let (last_t, last_cpu) = cpu_state.get();
         let snap = sysinfo::Snapshot::take_light();
         let dt = last_t.elapsed().as_secs_f64();
@@ -1599,13 +1698,18 @@ fn build_ui(app: &gtk::Application, opts: cli::Options, failed: Rc<Cell<bool>>) 
         // the profile can be switched at runtime by power-profiles-daemon
         set(&labels_t, "Performance mode", &sysinfo::performance_mode());
         set_performance_tip(&labels_t, &perf_tip_t);
-        // The `/proc` walks and hwmon reads below are the expensive part; once
-        // every five seconds is plenty, they do not change frame to frame.
+        // The process scans, vmmap walks and sensor reads below are the
+        // expensive part; once every five seconds is plenty, they do not
+        // change frame to frame.
         if n.is_multiple_of(5) {
             set(
                 &labels_t,
                 "Peak memory (since login)",
-                &sysinfo::fmt_mib(proc::session_memory_peak_mib()),
+                &if proc::memory_peak_available() {
+                    sysinfo::fmt_mib(proc::session_memory_peak_mib())
+                } else {
+                    "n/a (no kernel high-water mark)".to_string()
+                },
             );
             if let Some(p) = comp_t {
                 set(
@@ -1620,15 +1724,11 @@ fn build_ui(app: &gtk::Application, opts: cli::Options, failed: Rc<Cell<bool>>) 
                         "GPU memory (compositor)",
                         &sysinfo::fmt_mib(gpu.resident as f64 / 1048576.0),
                     );
+                } else {
+                    set(&labels_t, "GPU memory (compositor)", gpu_unavailable());
                 }
             }
-            let ps = sysinfo::psi_max("cpu.pressure").unwrap_or((0.0, 0.0));
-            let pm = sysinfo::psi_max("memory.pressure").unwrap_or((0.0, 0.0));
-            set(
-                &labels_t,
-                "Pressure (cpu/mem)",
-                &format!("cpu {:.1}% / mem {:.1}% (avg10)", ps.0, pm.0),
-            );
+            set(&labels_t, "Pressure (cpu/mem)", &psi_label());
             if let Some(t) = sysinfo::package_temp_c() {
                 set(&labels_t, "Package temp", &format!("{t:.0} °C"));
             }

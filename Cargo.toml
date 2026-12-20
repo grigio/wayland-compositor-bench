@@ -1,6 +1,6 @@
 [package]
 name = "wayland-compositor-bench"
-version = "0.6.3"
+version = "0.7.0"
 edition = "2021"
 rust-version = "1.92"
 description = "GTK4 Wayland compositor benchmark: session footprint, frame pacing and idle power"
@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 gtk = { package = "gtk4", version = "0.11.5", features = ["v4_10"] }
 glib = "0.22"
+libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 wayland-client = "0.31"

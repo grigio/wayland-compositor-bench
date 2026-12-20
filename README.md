@@ -50,9 +50,12 @@ Share your *Wayland Compositor* benchmark online with the hashtag **#wcbench**.
 
 ## Install
 
-Runs on Linux inside a Wayland session; there is no X11 mode. Session-wide
-figures need cgroup v2, and power needs RAPL or a battery — `--check` reports
-anything this machine cannot provide before you measure.
+Runs on Linux or FreeBSD inside a Wayland session; there is no X11 mode.
+Session-wide figures use cgroup v2 on Linux and the login session
+(`KERN_PROC_SESSION`) on FreeBSD. Power comes from RAPL on Linux where exposed,
+and from a discharging ACPI battery on FreeBSD; `--check` reports anything this
+machine cannot provide before you measure. Linux-only metrics (RAPL, PSI, DRM
+fdinfo GPU counters) are written as `null` on FreeBSD, never as zero.
 
 ### Released packages
 
@@ -110,7 +113,8 @@ launcher and icon as the Arch and Debian packages.
 
 To build you need Rust 1.92 or newer and GTK 4.16+ development headers
 (`backdrop-filter` is used by the window CSS); to run the tool you need a
-Wayland session:
+Wayland session. On FreeBSD you also need `libdrm` (for connectors, modes and
+EDID) and the base `libprocstat`/`libkvm`; GTK comes from packages:
 
 ```bash
 # Arch
@@ -118,6 +122,9 @@ sudo pacman -S --needed rust gtk4 pkgconf wayland
 
 # Debian / Ubuntu
 sudo apt install build-essential pkg-config libgtk-4-dev libwayland-dev
+
+# FreeBSD 16 (also builds on 15.x)
+sudo pkg install rust gtk4 pkgconf libdrm
 
 git clone https://github.com/grigio/wayland-compositor-bench
 cd wayland-compositor-bench
@@ -177,8 +184,9 @@ one you are chasing.
   undecorated window is otherwise mouse-driven.
 - **Pre-run access check:** before the first run the placeholder lists any
   metric this machine cannot provide — cgroup v1 or a missing session scope,
-  unreadable RAPL, a `hidepid` `/proc`, a missing `schedstat` or PSI — with the
-  path and the fix. A green tick says the check passed and every source is
+  unreadable RAPL, a `hidepid` `/proc`, a missing `schedstat` or PSI on Linux;
+  restricted `kinfo_getvmmap` or unavailable RAPL/PSI on FreeBSD — with the
+  condition and the fix. A green tick says the check passed and every source is
   readable; a red cross names the ones that are not. `--check` prints the same
   probe in more detail.
 - **CPU timeline:** the session CPU during the run, with phase marks, so you can
@@ -227,9 +235,10 @@ caveats, so a script can gate on it.
 
 The stack is the compositor plus the separate shell/panel/notification
 processes listed by `--stack` (Waybar, Noctalia, Quickshell, SwayNC, …). With
-`auto`, the tool looks for a known list in the measured session scope: the
-login session cgroup plus the systemd user manager when the desktop spans both.
-That matters because greetd can start the compositor in `session-N.scope` while
+`auto`, the tool looks for a known list in the measured session scope: on Linux
+the login session cgroup plus the systemd user manager when the desktop spans
+both; on FreeBSD the login session ID (`KERN_PROC_SESSION`). That matters
+because greetd can start the compositor in `session-N.scope` while
 `noctalia.service`, the portals and other user units live under
 `user@UID.service`; measuring only the login scope would miss the panel
 entirely. `none` reports the compositor core only. The JSON records the
@@ -264,9 +273,11 @@ Environment variables: `WG_BENCH_AUTORUN=1` (same as `--run`),
 | **protocols** | every `wl_registry` global with its version, grouped by tier; the whole snapshot is saved in the run JSON, including stale versions |
 | **peaks** | 25 ms sampler for RAM and CPU spikes during the run; the 100 ms CPU timeline and phase marks are saved in the JSON |
 
-All measurements come from `/proc`, the session's cgroup v2 and sysfs. The exact
-source of each figure, the session/cgroup resolution rules and the measurement
-window ordering are documented in [DESIGN.md](DESIGN.md#measurement-model).
+All measurements come from native platform interfaces: `/proc`, the session's
+cgroup v2 and sysfs on Linux; `sysctl`, `libprocstat`, `libkvm`, `libdrm` and
+ACPI on FreeBSD (no `/proc` or `/sys` reads). The exact source of each figure,
+the session-scope resolution rules and the measurement window ordering are
+documented in [DESIGN.md](DESIGN.md#measurement-model).
 
 ## Reading the numbers
 
@@ -285,8 +296,14 @@ window ordering are documented in [DESIGN.md](DESIGN.md#measurement-model).
   against the panel period. `fps` next to `cadence` still describes the rate the
   compositor settled into, which is useful for native-rate runs but flatters a
   throttled one.
-- `RAM` is the working set (`anon + shmem`), so a desktop that read 2 GiB of
-  files does not look worse than one that read nothing.
+- `RAM` is the working set: `anon + shmem` on Linux, so a desktop that read
+  2 GiB of files does not look worse than one that read nothing. On FreeBSD it
+  is the login session's resident set (sum of `ki_rssize`); the anon/shmem/file
+  split is an approximate vmmap proportion scaled to that total, `kernel` is
+  `null`, and swap is system-wide because FreeBSD has no per-session swap
+  accounting. FreeBSD compositor PSS is approximated from `kinfo_getvmmap`
+  object references scaled to each process's RSS, not per-page mapcounts, so
+  treat it as an estimate.
 - `psys` is the whole SoC (CPU + iGPU + fabric) — the best battery proxy. `pkg`
   is the CPU package alone, `bat` is what the battery reports.
 - `core` is the compositor process tree; `stack` adds the declared shell/panel
@@ -313,8 +330,9 @@ window ordering are documented in [DESIGN.md](DESIGN.md#measurement-model).
   without its trade-offs; read the axes.
 
 Every run carries a `confidence` of `high`, `medium` or `low`, derived from
-checks stored in the JSON: session cgroup resolved, compositor resolved by socket,
-presentation feedback, display refresh known, session clean, quiet CPU. When
+checks stored in the JSON: session scope resolved (cgroup on Linux, login
+session on FreeBSD), compositor resolved by socket, presentation feedback,
+display refresh known, session clean, quiet CPU. When
 `--json` writes a run it also stores the 100 ms CPU timeline and its phase marks,
 so spike patterns survive the medians. `--report` prints the failing checks and
 warns when a label mixes blur states or other incomparable context. The check
@@ -350,9 +368,9 @@ compositor must composite.
 
 ## Power readings
 
-RAPL `energy_uj` is `0400 root` on most distros. Power is optional and no
-measurement requires root: when the file is not world-readable the tool tries a
-non-interactive `sudo -n cat` for each power sample and never prompts. Set
+On Linux, RAPL `energy_uj` is `0400 root` on most distros. Power is optional
+and no measurement requires root: when the file is not world-readable the tool
+tries a non-interactive `sudo -n cat` for each power sample and never prompts. Set
 `WG_BENCH_NO_SUDO=1` to forbid that. Readings are taken outside the CPU
 measurement windows, so the fork cannot be charged to the session. To read it
 without sudo:
@@ -369,6 +387,11 @@ sudo udevadm control --reload && sudo udevadm trigger --subsystem-match=powercap
 `--check` says whether RAPL is readable. Without it, power columns are `null`,
 not zero.
 
+FreeBSD does not expose RAPL powercap, so `psys`/`pkg` are always `null`.
+Battery draw comes from the ACPI `hw.acpi.battery.*` sysctls when a real
+battery is present and discharging (`null` when absent, charging or full);
+there is no udev rule to install.
+
 ## Troubleshooting
 
 - Run `--check` first: it prints the session, compositor, display, power and
@@ -380,6 +403,11 @@ not zero.
   scope.
 - If `WAYLAND_DISPLAY` is unset, start the tool from inside a Wayland session.
 - If power is `null`, follow [Power readings](#power-readings).
+- On FreeBSD, RAPL, PSI pressure and DRM fdinfo GPU time/memory are not
+  available by design and are reported as `null`; a non-`socket` compositor
+  source usually means `WAYLAND_DISPLAY`/`XDG_RUNTIME_DIR` does not point at
+  the running compositor's socket. Backlight comes from `/dev/backlight/*` and
+  requires access to that device (usually the `video` group).
 
 ## What this does not measure
 
@@ -394,7 +422,8 @@ not zero.
 - **HDR, colour accuracy, VRR behaviour, multi-monitor.** First connected output
   only.
 - **XWayland** clients and the cost of the X server.
-- **Power on machines with no battery and no readable RAPL.**
+- **Power on machines with no battery and no readable RAPL**, and RAPL/PSI/DRM
+  fdinfo GPU counters on FreeBSD, where those Linux interfaces do not exist.
 
 ## Development
 
@@ -407,8 +436,9 @@ cargo build --release --locked
 
 The tests run headless. `makepkg -si` builds the Arch package from the checkout;
 `packaging/build-deb.sh` builds the Debian package on Debian 13;
-`nix flake check` builds and tests the Nix package. `nix develop` drops into a
-shell with the same dependencies. Issues and pull requests are welcome.
+`nix flake check` builds and tests the Nix package; CI also builds and tests on
+FreeBSD with `gtk4`, `libdrm` and `pkgconf` installed. `nix develop` drops into
+a shell with the same dependencies. Issues and pull requests are welcome.
 
 ## Documentation
 

@@ -2,13 +2,15 @@
 //!
 //! What changed from the first version, and why:
 //!
-//! - Compositor CPU comes from `schedstat` (nanoseconds) instead of
+//! - Compositor CPU comes from per-thread `schedstat` nanoseconds on Linux and
+//!   the process-aggregate `ki_rusage` microseconds on FreeBSD, instead of
 //!   utime+stime (10 ms ticks). At 120 Hz a lean compositor burns ~2 ms of CPU
 //!   per second: tick granularity is the whole signal.
 //! - Frame intervals, throughput and drops come from `presentation_time` (when
 //!   the frame was actually scanned out), not from GDK's frame counter, which
 //!   counts the client's own paints.
-//! - GPU time comes from the DRM client counters in `/proc/<pid>/fdinfo`.
+//! - On Linux, GPU time comes from the DRM client counters in
+//!   `/proc/<pid>/fdinfo`; FreeBSD has no equivalent and reports it as null.
 //! - Two frame scenarios: one animated surface, and that surface plus N extra
 //!   toplevels drawing every frame. A static desktop and a 126 px strip do not
 //!   exercise a compositor.
@@ -41,11 +43,48 @@ const WINDOW_BASELINE_SETTLE_MS: u64 = 1000;
 /// meaningless, however small the delta itself is.
 const WINDOW_DRIFT_MIB: f64 = 5.0;
 /// Peak sampler period. 25 ms is fine enough to see a window-open spike and
-/// cheap enough (two small files per tick) to stay below 0.1 % CPU.
+/// cheap enough (one cheap session sample per tick) to stay below 0.1 % CPU.
 const PEAK_PERIOD_MS: u64 = 25;
 /// Quiescence is decided in 2 s windows; the session is "settled" when the last
 /// three are within 50 % of each other.
 const QUIET_WINDOW_S: f64 = 2.0;
+
+/// Name of the session-scope check, shared by the checklist, confidence and
+/// tests. Linux measures a cgroup; FreeBSD measures a login session ID.
+#[cfg(target_os = "linux")]
+const SESSION_CHECK: &str = "session cgroup";
+#[cfg(target_os = "freebsd")]
+const SESSION_CHECK: &str = "login session";
+
+#[cfg(target_os = "linux")]
+fn rapl_unavailable_detail() -> &'static str {
+    "unreadable (root-only)"
+}
+
+#[cfg(target_os = "freebsd")]
+fn rapl_unavailable_detail() -> &'static str {
+    "unavailable (no RAPL on FreeBSD)"
+}
+
+#[cfg(target_os = "linux")]
+fn power_unavailable() -> &'static str {
+    "not readable (root-only, see README)"
+}
+
+#[cfg(target_os = "freebsd")]
+fn power_unavailable() -> &'static str {
+    "unavailable (FreeBSD has no RAPL)"
+}
+
+#[cfg(target_os = "linux")]
+fn gpu_time_unavailable() -> &'static str {
+    "no DRM counters"
+}
+
+#[cfg(target_os = "freebsd")]
+fn gpu_time_unavailable() -> &'static str {
+    "unavailable on FreeBSD (no DRM fdinfo counters)"
+}
 
 pub struct Summary {
     /// delivered frames as a share of the panel refresh, one surface
@@ -220,8 +259,8 @@ struct Series {
 }
 
 impl Series {
-    /// Start a new measurable run at `now`, with the cgroup counter `cpu` as
-    /// the baseline for the next sample.
+    /// Start a new measurable run at `now`, with the session CPU counter `cpu`
+    /// as the baseline for the next sample.
     fn reset_at(&mut self, now: Instant, cpu: u64) {
         self.t0 = None;
         self.points.clear();
@@ -300,28 +339,14 @@ impl Sampler {
             series.clone(),
         );
         let join = std::thread::spawn(move || {
-            let dirs = proc::session_cgroups();
             if let Ok(mut se) = se.lock() {
                 se.reset_at(Instant::now(), proc::session_cpu_usec());
             }
             while !s.load(Ordering::Relaxed) {
-                // Peak *working set*, not `memory.current`: the latter is mostly
-                // page cache, which moves with whatever else the session reads.
-                // Sum over both halves of a split desktop.
-                let mut ws = 0u64;
-                for dir in dirs {
-                    if let Ok(text) = std::fs::read_to_string(dir.join("memory.stat")) {
-                        for line in text.lines() {
-                            let mut it = line.split_whitespace();
-                            let (Some(k), Some(v)) = (it.next(), it.next()) else {
-                                continue;
-                            };
-                            if k == "anon" || k == "shmem" {
-                                ws += v.parse::<u64>().unwrap_or(0);
-                            }
-                        }
-                    }
-                }
+                // Peak *working set*, not page cache: anon + shmem from
+                // cgroup v2 on Linux, resident session pages from
+                // KERN_PROC_SESSION on FreeBSD.
+                let ws = proc::session_working_set_bytes();
                 if ws > 0 {
                     m.fetch_max(ws, Ordering::Relaxed);
                 }
@@ -420,10 +445,10 @@ struct Probe {
 
 impl Probe {
     /// Before the measured window: scans first, then the session/app counters
-    /// and the timestamp, so the probe's own `/proc` walk is outside the window.
+    /// and the timestamp, so the probe's own process scan is outside the window.
     fn before(pid: Option<u32>) -> Self {
         let tasks = pid.map(proc::tasks).unwrap_or_default();
-        let comp_ns = tasks.iter().map(|t| t.ns).sum();
+        let comp_ns = pid.map(|p| proc::process_cpu_ns(p, &tasks)).unwrap_or(0);
         let gpu = pid.map(proc::gpu).unwrap_or_default();
         let app_gpu = proc::gpu(std::process::id());
         let session_usec = proc::session_cpu_usec();
@@ -446,7 +471,7 @@ impl Probe {
         let app_ns = proc::cpu_ns(std::process::id());
         let at = Instant::now();
         let tasks = pid.map(proc::tasks).unwrap_or_default();
-        let comp_ns = tasks.iter().map(|t| t.ns).sum();
+        let comp_ns = pid.map(|p| proc::process_cpu_ns(p, &tasks)).unwrap_or(0);
         let gpu = pid.map(proc::gpu).unwrap_or_default();
         let app_gpu = proc::gpu(std::process::id());
         Self {
@@ -737,7 +762,7 @@ struct Settle {
 /// figure into a diagnosis.
 ///
 /// A process that did not exist at the start of the window is skipped: its
-/// `/proc` CPU time is its whole lifetime, and charging that to this window is
+/// recorded CPU time is its whole lifetime, and charging that to this window is
 /// how a short-lived helper turns into a fake 30 % offender.
 fn cpu_attribution(
     before: &proc::CpuSnapshot,
@@ -853,7 +878,7 @@ async fn run(ui: BenchUi) {
 
     let mut checks = vec![
         report::Check {
-            name: "session cgroup".into(),
+            name: SESSION_CHECK.into(),
             ok: proc::cgroup_exact(),
             detail: proc::cgroup_paths(),
         },
@@ -894,7 +919,7 @@ async fn run(ui: BenchUi) {
                 (true, true) => "psys + package".into(),
                 (true, false) => "psys only".into(),
                 (false, true) => "package only".into(),
-                (false, false) => "unreadable (root-only)".into(),
+                (false, false) => rapl_unavailable_detail().into(),
             },
         },
         report::Check {
@@ -1035,17 +1060,34 @@ async fn run(ui: BenchUi) {
         ),
     );
     ui.add("session memory", &sysinfo::fmt_mib(i1.working_set_mib()));
-    ui.add(
-        "  anon / shm / file",
-        &format!(
-            "{:.0} / {:.0} / {:.0} MiB",
-            i1.anon_mib, i1.shmem_mib, i1.file_mib
-        ),
-    );
-    ui.add(
-        "  kernel / swap",
-        &format!("{:.0} / {:.1} MiB", i1.kernel_mib, i1.swap_mib),
-    );
+    #[cfg(target_os = "linux")]
+    {
+        ui.add(
+            "  anon / shm / file",
+            &format!(
+                "{:.0} / {:.0} / {:.0} MiB",
+                i1.anon_mib, i1.shmem_mib, i1.file_mib
+            ),
+        );
+        ui.add(
+            "  kernel / swap",
+            &format!("{:.0} / {:.1} MiB", i1.kernel_mib, i1.swap_mib),
+        );
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        ui.add(
+            "  anon / shm / file (approx vmmap)",
+            &format!(
+                "{:.0} / {:.0} / {:.0} MiB",
+                i1.anon_mib, i1.shmem_mib, i1.file_mib
+            ),
+        );
+        ui.add(
+            "  system swap",
+            &format!("{:.1} MiB (system-wide)", i1.swap_mib),
+        );
+    }
     ui.add("  processes", &i1.procs.to_string());
     ui.add("session CPU", &format!("{cpu_pct:.2} % of one core"));
     ui.add(
@@ -1090,7 +1132,7 @@ async fn run(ui: BenchUi) {
         &match (psys_w, pkg_w) {
             (Some(ps), Some(pk)) => format!("{ps:.1} W psys · {pk:.1} W pkg"),
             (Some(ps), None) => format!("{ps:.1} W psys"),
-            _ => "not readable (root-only, see README)".to_string(),
+            _ => power_unavailable().to_string(),
         },
     );
     ui.add(
@@ -1137,12 +1179,25 @@ async fn run(ui: BenchUi) {
     let client_delta = delta - comp_delta;
     let delta_valid = n > 0 && delta >= 0.0 && baseline_drift.abs() <= WINDOW_DRIFT_MIB;
     let per_window = delta_valid.then(|| delta / f64::from(n));
-    // Window buffers are dmabufs here: they never appear in the session cgroup,
-    // and GTK keeps a large buffer pool, so the delta is ~0. Report what is
-    // actually held instead of pretending a per-window GPU cost exists.
+    // Window buffers are dmabufs here: they are not part of the measured
+    // session working set, and GTK keeps a large buffer pool, so the delta is
+    // ~0. Report what is actually held instead of pretending a per-window GPU
+    // cost exists.
     // The compositor's number excludes the clients' buffers it imported.
-    let client_gpu = with_gpu_self.resident as f64 / 1048576.0;
-    let comp_gpu = with_gpu_comp.private as f64 / 1048576.0;
+    #[cfg(target_os = "linux")]
+    let (client_gpu, comp_gpu) = (
+        Some(with_gpu_self.resident as f64 / 1048576.0),
+        Some(with_gpu_comp.private as f64 / 1048576.0),
+    );
+    #[cfg(target_os = "freebsd")]
+    let (client_gpu, comp_gpu) = (
+        with_gpu_self
+            .available()
+            .then(|| with_gpu_self.resident as f64 / 1048576.0),
+        with_gpu_comp
+            .available()
+            .then(|| with_gpu_comp.private as f64 / 1048576.0),
+    );
 
     let extras: Vec<(gtk::DrawingArea, Rc<Cell<f64>>)> = wins
         .iter()
@@ -1193,9 +1248,18 @@ async fn run(ui: BenchUi) {
     );
     ui.add(
         "GPU memory held",
-        &format!(
-            "client {client_gpu:.0} MiB · compositor {comp_gpu:.0} MiB (pooled, not per window)"
-        ),
+        &match (client_gpu, comp_gpu) {
+            (Some(c), Some(p)) => {
+                format!("client {c:.0} MiB · compositor {p:.0} MiB (pooled, not per window)")
+            }
+            (Some(c), None) => {
+                format!("client {c:.0} MiB · compositor n/a (pooled, not per window)")
+            }
+            (None, Some(p)) => {
+                format!("client n/a · compositor {p:.0} MiB (pooled, not per window)")
+            }
+            (None, None) => gpu_time_unavailable().to_string(),
+        },
     );
     ui.add(
         "per extra toplevel",
@@ -1215,9 +1279,16 @@ async fn run(ui: BenchUi) {
         "post-close drift",
         &format!("{post_close_drift:+.0} MiB between two post-close samples"),
     );
+    #[cfg(target_os = "linux")]
     ui.add(
         "what is counted",
         "anon + shmem. dmabuf/GPU buffers live in the driver, not in the session cgroup",
+    );
+    #[cfg(target_os = "freebsd")]
+    ui.add(
+        "what is counted",
+        "session RSS (sum of process resident sets; shared pages count once per process). \
+         dmabuf/GPU buffers are not included",
     );
 
     // ------------------------------------------------------------- peaks ---
@@ -1277,6 +1348,8 @@ async fn run(ui: BenchUi) {
             ok: r.gpu_ms_per_frame.is_some() || r.app_gpu_ms_per_frame.is_some(),
             detail: if r.gpu_ms_per_frame.is_some() || r.app_gpu_ms_per_frame.is_some() {
                 "DRM fdinfo".into()
+            } else if !proc::gpu_counters_available() {
+                "unavailable on FreeBSD (no DRM fdinfo counters)".into()
             } else {
                 "not exposed by this driver".into()
             },
@@ -1384,7 +1457,10 @@ async fn run(ui: BenchUi) {
             anon_mib: i1.anon_mib,
             shmem_mib: i1.shmem_mib,
             file_mib: i1.file_mib,
-            kernel_mib: i1.kernel_mib,
+            #[cfg(target_os = "linux")]
+            kernel_mib: Some(i1.kernel_mib),
+            #[cfg(target_os = "freebsd")]
+            kernel_mib: None,
             swap_mib: i1.swap_mib,
             procs: i1.procs,
             cpu_pct,
@@ -1571,7 +1647,7 @@ async fn frame_test(
     });
 
     // The probes bracket the CPU window; the power samples bracket only the
-    // sleep, so a slow `/proc` walk is not charged to the frame test and the
+    // sleep, so a slow process scan is not charged to the frame test and the
     // RAPL reading itself is not mistaken for the test's cost.
     let before = Probe::before(pid);
     let pw0 = power::sample();
@@ -1668,7 +1744,7 @@ async fn frame_test(
             (Some(c), Some(a)) => format!("{:.3} ms ({c:.3} comp + {a:.3} client)", c + a),
             (Some(c), None) => format!("{c:.3} ms (compositor only)"),
             (None, Some(a)) => format!("{a:.3} ms (client only)"),
-            (None, None) => "no DRM counters".into(),
+            (None, None) => gpu_time_unavailable().into(),
         },
     );
     ui.add("app CPU per frame", &format!("{app_ms:.3} ms"));
@@ -1683,7 +1759,7 @@ async fn frame_test(
         &match (psys_w, pkg_w) {
             (Some(ps), Some(pk)) => format!("{ps:.1} W psys · {pk:.1} W pkg"),
             (Some(ps), None) => format!("{ps:.1} W psys"),
-            _ => "not readable (root-only, see README)".to_string(),
+            _ => power_unavailable().to_string(),
         },
     );
     if let Some(w) = batt_w {
@@ -1743,7 +1819,7 @@ fn confidence(checks: &[report::Check]) -> &'static str {
             .map(|c| !c.ok)
             .unwrap_or(true)
     };
-    if bad("session cgroup") || bad("compositor process") || bad("frame data") {
+    if bad(SESSION_CHECK) || bad("compositor process") || bad("frame data") {
         "low"
     } else if bad("presentation feedback")
         || bad("display refresh")
@@ -1782,7 +1858,7 @@ mod tests {
             detail: String::new(),
         };
         let base = vec![
-            ok("session cgroup"),
+            ok(SESSION_CHECK),
             ok("compositor process"),
             ok("display refresh"),
             ok("clean session"),

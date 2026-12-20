@@ -1,31 +1,60 @@
-//! The measurement layer: everything read from /proc, /sys and the session's
-//! cgroup v2. Nothing here schedules, renders or sleeps.
+//! The measurement layer: session scope and memory, processes and threads,
+//! per-client GPU counters (Linux) and the compositor socket owner.
+//! Nothing here schedules, renders or sleeps.
 //!
 //! Two rules drive the code:
 //!
-//! - CPU time comes from `/proc/<pid>/task/*/schedstat` (nanoseconds), not from
-//!   utime+stime at `CLK_TCK` resolution. At 120 Hz a lean compositor burns
-//!   ~2 ms of CPU per second; 10 ms tick granularity cannot see that.
+//! - CPU time comes from low-overhead counters (`schedstat` in nanoseconds on
+//!   Linux, process-aggregate `ki_rusage` in microseconds on FreeBSD, both
+//!   exposed here in nanoseconds), not from tick-resolution process totals. At
+//!   120 Hz a lean compositor burns ~2 ms of CPU per second; 10 ms tick
+//!   granularity cannot see that.
 //! - The compositor is the process that owns the `WAYLAND_DISPLAY` listening
 //!   socket, not "the oldest process with a known name". Nested compositors and
 //!   multi-seat setups make the name heuristic pick the wrong process.
+//!
+//! Linux reads `/proc` and the session's cgroup v2. FreeBSD uses native
+//! `sysctl`, `libprocstat` and `KERN_PROC_SESSION`; the Linux-only paths are
+//! compiled only on Linux and live in this file, while the FreeBSD backend is
+//! `proc/freebsd.rs`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+#[cfg(target_os = "freebsd")]
+mod freebsd;
+#[cfg(target_os = "freebsd")]
+pub use freebsd::*;
+
 pub fn read(path: &str) -> Option<String> {
     fs::read_to_string(path).ok().map(|s| s.trim().to_string())
 }
 
+#[cfg(target_os = "linux")]
 pub fn read_u64(path: &str) -> Option<u64> {
     read(path)?.parse().ok()
+}
+
+/// One pass over Linux `memory.stat`, or the FreeBSD vmmap classification, for
+/// every session memory field we report.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MemStat {
+    pub anon: f64,
+    pub file: f64,
+    pub shmem: f64,
+    pub kernel: f64,
+    #[cfg(target_os = "linux")]
+    pub slab: f64,
+    #[cfg(target_os = "linux")]
+    pub sock: f64,
 }
 
 // ---------------------------------------------------------------- cgroup ---
 
 /// Which kind of cgroup holds the session.
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Scope {
     /// A logind login session scope, `session-N.scope`.
@@ -47,6 +76,7 @@ enum Scope {
     UserSlice,
 }
 
+#[cfg(target_os = "linux")]
 impl Scope {
     /// True when every process below the directory belongs to this session.
     fn exact(self) -> bool {
@@ -54,6 +84,7 @@ impl Scope {
     }
 }
 
+#[cfg(target_os = "linux")]
 struct ScopeDir {
     /// One directory normally; the login scope plus the user manager when the
     /// desktop spans both. Disjoint subtrees, so their counters add up.
@@ -67,6 +98,7 @@ struct ScopeDir {
 /// `user.slice`, so a desktop that puts the compositor in one and the panel in
 /// the other must be measured as the union. Pure so the rule is testable
 /// without cgroup v2.
+#[cfg(target_os = "linux")]
 fn combine_scopes(
     primary: PathBuf,
     kind: Scope,
@@ -89,6 +121,7 @@ fn combine_scopes(
 /// `session-N.scope` at all. Looking only for a login session scope therefore
 /// dropped to the user slice, which also holds other logins; the user manager
 /// is the scope that actually contains this desktop.
+#[cfg(target_os = "linux")]
 fn resolve_scope(path: &str, uid: u32) -> (PathBuf, Scope) {
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     for (i, seg) in segs.iter().enumerate() {
@@ -111,6 +144,7 @@ fn resolve_scope(path: &str, uid: u32) -> (PathBuf, Scope) {
     )
 }
 
+#[cfg(target_os = "linux")]
 fn scope_dir() -> &'static ScopeDir {
     static SCOPE: OnceLock<ScopeDir> = OnceLock::new();
     SCOPE.get_or_init(|| {
@@ -151,21 +185,25 @@ fn scope_dir() -> &'static ScopeDir {
 /// systemd user manager that hosts the desktop (`GNOME`, `Plasma`), or both
 /// when the compositor and the shell live in different halves. Falls back to
 /// the user slice when neither exists (some greeters, containers).
+#[cfg(target_os = "linux")]
 pub fn session_cgroups() -> &'static [PathBuf] {
     &scope_dir().dirs
 }
 
 /// False only when we fell back to the user slice, which also contains other
 /// sessions and unrelated processes.
+#[cfg(target_os = "linux")]
 pub fn cgroup_exact() -> bool {
     scope_dir().kind.exact()
 }
 
 /// Human name of the resolved scope, for `--check`.
+#[cfg(target_os = "linux")]
 pub fn cgroup_label() -> &'static str {
     cgroup_label_str(scope_dir().kind)
 }
 
+#[cfg(target_os = "linux")]
 fn cgroup_label_str(kind: Scope) -> &'static str {
     match kind {
         Scope::Login => "login session scope",
@@ -178,10 +216,12 @@ fn cgroup_label_str(kind: Scope) -> &'static str {
 /// Stable machine-readable name for the resolved scope. Two runs measured on
 /// different kinds of cgroup are not the same session measurement, even when
 /// both are exact, so this travels in the JSON and `--compare` warns on it.
+#[cfg(target_os = "linux")]
 pub fn cgroup_kind() -> &'static str {
     cgroup_kind_str(scope_dir().kind)
 }
 
+#[cfg(target_os = "linux")]
 fn cgroup_kind_str(kind: Scope) -> &'static str {
     match kind {
         Scope::Login => "login-session",
@@ -192,6 +232,7 @@ fn cgroup_kind_str(kind: Scope) -> &'static str {
 }
 
 /// The measured cgroup paths as one printable string, for `--check` and JSON.
+#[cfg(target_os = "linux")]
 pub fn cgroup_paths() -> String {
     session_cgroups()
         .iter()
@@ -201,12 +242,14 @@ pub fn cgroup_paths() -> String {
 }
 
 /// Session CPU time summed over every measured cgroup.
+#[cfg(target_os = "linux")]
 pub fn session_cpu_usec() -> u64 {
     session_cgroups().iter().map(|d| cpu_usage_usec(d)).sum()
 }
 
 /// Every process in the measured cgroups. The subtrees can overlap (the login
 /// scope and the user manager may both contain a PID), so deduplicate.
+#[cfg(target_os = "linux")]
 pub fn session_pids() -> Vec<u32> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -221,6 +264,7 @@ pub fn session_pids() -> Vec<u32> {
 }
 
 /// `memory.stat` summed over the measured cgroups.
+#[cfg(target_os = "linux")]
 pub fn session_mem_stat() -> MemStat {
     let mut out = MemStat::default();
     for dir in session_cgroups() {
@@ -236,6 +280,7 @@ pub fn session_mem_stat() -> MemStat {
 }
 
 /// `memory.current` summed over the measured cgroups.
+#[cfg(target_os = "linux")]
 pub fn session_memory_current_mib() -> f64 {
     session_cgroups()
         .iter()
@@ -245,6 +290,7 @@ pub fn session_memory_current_mib() -> f64 {
 }
 
 /// `memory.swap.current` summed over the measured cgroups.
+#[cfg(target_os = "linux")]
 pub fn session_swap_current_mib() -> f64 {
     session_cgroups()
         .iter()
@@ -255,10 +301,17 @@ pub fn session_swap_current_mib() -> f64 {
 
 /// Sum of the per-cgroup high-water marks. Each kernel peak is its own maximum,
 /// so this is an upper bound on the union's peak, never a lower one.
+#[cfg(target_os = "linux")]
 pub fn session_memory_peak_mib() -> f64 {
     session_cgroups().iter().map(|d| memory_peak_mib(d)).sum()
 }
 
+/// True where the kernel records a resettable session memory high-water mark.
+pub fn memory_peak_available() -> bool {
+    cfg!(target_os = "linux")
+}
+
+#[cfg(target_os = "linux")]
 pub fn cpu_usage_usec(dir: &Path) -> u64 {
     fs::read_to_string(dir.join("cpu.stat"))
         .ok()
@@ -272,16 +325,7 @@ pub fn cpu_usage_usec(dir: &Path) -> u64 {
 
 /// One pass over `memory.stat` for every field we report. Reading the file once
 /// per field was three reads of the same file per sample.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct MemStat {
-    pub anon: f64,
-    pub file: f64,
-    pub shmem: f64,
-    pub kernel: f64,
-    pub slab: f64,
-    pub sock: f64,
-}
-
+#[cfg(target_os = "linux")]
 pub fn mem_stat(dir: &Path) -> MemStat {
     let mut out = MemStat::default();
     let Ok(s) = fs::read_to_string(dir.join("memory.stat")) else {
@@ -307,16 +351,40 @@ pub fn mem_stat(dir: &Path) -> MemStat {
     out
 }
 
+/// Session working set in bytes: the actual resident anonymous and shared
+/// memory, without page cache. This is the cheap value the 25 ms peak sampler
+/// polls, so it must not walk every process's mappings on FreeBSD.
+#[cfg(target_os = "linux")]
+pub fn session_working_set_bytes() -> u64 {
+    let mut total = 0u64;
+    for dir in session_cgroups() {
+        if let Ok(text) = fs::read_to_string(dir.join("memory.stat")) {
+            for line in text.lines() {
+                let mut it = line.split_whitespace();
+                let (Some(k), Some(v)) = (it.next(), it.next()) else {
+                    continue;
+                };
+                if k == "anon" || k == "shmem" {
+                    total += v.parse::<u64>().unwrap_or(0);
+                }
+            }
+        }
+    }
+    total
+}
+
 /// Every process in the cgroup subtree, not just the ones attached directly to
 /// its root. systemd keeps the session's processes in child cgroups
 /// (`session.slice`, `app.slice`), so `user@<uid>.service/cgroup.procs` is
 /// usually empty even though the whole desktop lives below it.
+#[cfg(target_os = "linux")]
 pub fn pids_in_cgroup(dir: &Path) -> Vec<u32> {
     let mut out = Vec::new();
     collect_pids(dir, 0, &mut out);
     out
 }
 
+#[cfg(target_os = "linux")]
 fn collect_pids(dir: &Path, depth: u32, out: &mut Vec<u32>) {
     // User hierarchies are shallow; the cap only stops a symlink loop.
     if depth > 32 {
@@ -337,12 +405,14 @@ fn collect_pids(dir: &Path, depth: u32, out: &mut Vec<u32>) {
 /// The kernel's own high-water mark for the session, in MiB. It is only
 /// resettable by root, so it is reported as "since login" and never as the peak
 /// of a single run.
+#[cfg(target_os = "linux")]
 pub fn memory_peak_mib(dir: &Path) -> f64 {
     read_u64(dir.join("memory.peak").to_string_lossy().as_ref()).unwrap_or(0) as f64 / 1048576.0
 }
 
 // ------------------------------------------------------------------ proc ---
 
+#[cfg(target_os = "linux")]
 #[derive(Clone, Debug, Default)]
 pub struct Stat {
     pub ppid: u32,
@@ -350,6 +420,7 @@ pub struct Stat {
 
 /// `/proc/<pid>/stat`'s parent field. The command name may contain spaces and
 /// parentheses, so the split has to go through the last `)`.
+#[cfg(target_os = "linux")]
 pub fn stat(pid: u32) -> Option<Stat> {
     let s = read(&format!("/proc/{pid}/stat"))?;
     let close = s.rfind(')')?;
@@ -357,6 +428,7 @@ pub fn stat(pid: u32) -> Option<Stat> {
     Some(Stat { ppid })
 }
 
+#[cfg(target_os = "linux")]
 pub fn comm(pid: u32) -> Option<String> {
     read(&format!("/proc/{pid}/comm"))
 }
@@ -364,6 +436,7 @@ pub fn comm(pid: u32) -> Option<String> {
 /// Full command line with NUL separators turned into spaces. `comm` is capped
 /// at 15 bytes, so a shell like `xdg-desktop-portal-gnome` needs this to be
 /// identified reliably.
+#[cfg(target_os = "linux")]
 pub fn cmdline(pid: u32) -> String {
     read(&format!("/proc/{pid}/cmdline"))
         .unwrap_or_default()
@@ -400,12 +473,14 @@ pub fn display_name(pid: u32) -> Option<String> {
 pub struct Task {
     pub tid: u32,
     pub comm: String,
-    /// CPU time in nanoseconds, from `schedstat` field 1
+    /// CPU time in nanoseconds (`schedstat` on Linux; FreeBSD `ki_rusage`
+    /// microseconds scaled to nanoseconds)
     pub ns: u64,
 }
 
 /// Every thread of a process with its CPU time, busiest first. `schedstat` is
 /// per-thread, so the process total is the sum over `/proc/<pid>/task/*`.
+#[cfg(target_os = "linux")]
 pub fn tasks(pid: u32) -> Vec<Task> {
     let mut out = Vec::new();
     let Ok(rd) = fs::read_dir(format!("/proc/{pid}/task")) else {
@@ -425,12 +500,37 @@ pub fn tasks(pid: u32) -> Vec<Task> {
     out
 }
 
-/// Process CPU time in nanoseconds: the sum over its threads.
+/// Process CPU time in nanoseconds.
+///
+/// Linux sums `schedstat` over the process's threads; FreeBSD uses the
+/// process's aggregate `ki_rusage`, which includes exited threads.
+#[cfg(target_os = "linux")]
 pub fn cpu_ns(pid: u32) -> u64 {
     tasks(pid).iter().map(|t| t.ns).sum()
 }
 
+#[cfg(target_os = "freebsd")]
+pub fn cpu_ns(pid: u32) -> u64 {
+    cpu_time_ns(pid).unwrap_or(0)
+}
+
+/// Compositor CPU window counter paired with a task snapshot.
+///
+/// Linux sums the per-thread `schedstat` snapshot already read for
+/// `thread_shares`; FreeBSD reads the process's aggregate `ki_rusage`, while
+/// `tasks` stays the live-thread list used for thread shares.
+#[cfg(target_os = "linux")]
+pub fn process_cpu_ns(_pid: u32, tasks: &[Task]) -> u64 {
+    tasks.iter().map(|t| t.ns).sum()
+}
+
+#[cfg(target_os = "freebsd")]
+pub fn process_cpu_ns(pid: u32, _tasks: &[Task]) -> u64 {
+    cpu_ns(pid)
+}
+
 /// Proportional set size of one process, in KiB.
+#[cfg(target_os = "linux")]
 pub fn pss_kb(pid: u32) -> u64 {
     read(&format!("/proc/{pid}/smaps_rollup"))
         .and_then(|s| {
@@ -450,6 +550,7 @@ pub fn pss_kb(pid: u32) -> u64 {
 /// start. Threads share their process's resident set, so the sum runs over
 /// processes; the sum over *names* is what turns a dozen WebKit children into one
 /// bar per application instead of a dozen.
+#[cfg(target_os = "linux")]
 pub fn ram_by_name() -> Vec<(String, f64)> {
     let mut by_name: HashMap<String, f64> = HashMap::new();
     let Ok(rd) = fs::read_dir("/proc") else {
@@ -477,6 +578,7 @@ pub fn ram_by_name() -> Vec<(String, f64)> {
     out
 }
 
+#[cfg(target_os = "linux")]
 fn vm_rss_kb(status: &str) -> Option<u64> {
     status.lines().find_map(|line| {
         let rest = line.strip_prefix("VmRSS:")?;
@@ -486,6 +588,7 @@ fn vm_rss_kb(status: &str) -> Option<u64> {
 
 /// PSS of a process and all its descendants, in KiB. One pass over `/proc`
 /// builds the parent map instead of re-scanning it for every node.
+#[cfg(target_os = "linux")]
 pub fn pss_tree(pid: u32) -> (u64, Vec<u32>) {
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
     if let Ok(rd) = fs::read_dir("/proc") {
@@ -523,10 +626,12 @@ pub struct ProcStatus {
     pub threads: u32,
 }
 
+#[cfg(target_os = "linux")]
 pub fn status(pid: u32) -> ProcStatus {
     parse_status(&read(&format!("/proc/{pid}/status")).unwrap_or_default())
 }
 
+#[cfg(target_os = "linux")]
 fn parse_status(s: &str) -> ProcStatus {
     let mut out = ProcStatus::default();
     for line in s.lines() {
@@ -556,6 +661,7 @@ fn parse_status(s: &str) -> ProcStatus {
 /// `/proc/<pid>/status` prints only the leader's counters. Every other thread
 /// has its own status file, and on a compositor the worker threads often do most
 /// of the waking, so summing the leader alone undercounts by a large factor.
+#[cfg(target_os = "linux")]
 pub fn process_wakeups(pid: u32) -> u64 {
     wakeups_in_task_dir(Path::new(&format!("/proc/{pid}/task")))
 }
@@ -563,6 +669,7 @@ pub fn process_wakeups(pid: u32) -> u64 {
 /// Sum the wakeup counters in one `task/` directory. Split out so the summing
 /// rule can be tested without racing threads entering and leaving the test
 /// process: a thread that exits takes its counter with it.
+#[cfg(target_os = "linux")]
 fn wakeups_in_task_dir(dir: &Path) -> u64 {
     let Ok(rd) = fs::read_dir(dir) else {
         return 0;
@@ -579,6 +686,7 @@ fn wakeups_in_task_dir(dir: &Path) -> u64 {
 /// CPU time of one process in nanoseconds, from `utime + stime` in
 /// `/proc/<pid>/stat`. Coarser than `schedstat` (10 ms ticks) but one file per
 /// process, which is what a whole-`/proc` attribution pass needs.
+#[cfg(target_os = "linux")]
 pub fn cpu_time_ns(pid: u32) -> Option<u64> {
     let s = read(&format!("/proc/{pid}/stat"))?;
     let close = s.rfind(')')?;
@@ -588,6 +696,7 @@ pub fn cpu_time_ns(pid: u32) -> Option<u64> {
     Some((utime + stime) * 1_000_000_000 / clock_ticks())
 }
 
+#[cfg(target_os = "linux")]
 fn clock_ticks() -> u64 {
     static TICKS: OnceLock<u64> = OnceLock::new();
     *TICKS.get_or_init(|| {
@@ -615,6 +724,7 @@ pub struct CpuSnapshot {
 
 /// Per-process `utime + stime` for every measured cgroup, without re-reading the
 /// cgroup total. Used when the total comes from a different, tighter instant.
+#[cfg(target_os = "linux")]
 pub fn cpu_procs() -> Vec<(u32, String, u64)> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -668,12 +778,14 @@ impl Gpu {
 
 /// Leading number of a `key:\t<number> [unit]` value. The kernel prints units
 /// on some keys (`126584 KiB`, `1234 ns`) and not on others.
+#[cfg(target_os = "linux")]
 fn parse_num(v: &str) -> Option<u64> {
     v.split_whitespace().next()?.parse().ok()
 }
 
 /// Memory counters carry a unit and it is not always the same one:
 /// `drm-resident-gtt: 126584 KiB` next to `drm-shared-gtt: 48 MiB`.
+#[cfg(target_os = "linux")]
 fn parse_bytes(v: &str) -> Option<u64> {
     let mut it = v.split_whitespace();
     let n: f64 = it.next()?.parse().ok()?;
@@ -688,6 +800,7 @@ fn parse_bytes(v: &str) -> Option<u64> {
 
 /// Several fds can point at the same DRM client and report identical counters,
 /// so values are merged per client id (max per engine), never summed.
+#[cfg(target_os = "linux")]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct FdInfo {
     id: u64,
@@ -700,6 +813,7 @@ struct FdInfo {
 
 /// One fdinfo file. Several fds can point at the same DRM client and report
 /// identical counters, so callers merge per `id` (max), never sum.
+#[cfg(target_os = "linux")]
 fn parse_fdinfo(text: &str) -> Option<FdInfo> {
     let mut id = None;
     let mut out = FdInfo::default();
@@ -763,11 +877,13 @@ fn parse_fdinfo(text: &str) -> Option<FdInfo> {
     Some(out)
 }
 
+#[cfg(target_os = "linux")]
 fn insert_max(map: &mut BTreeMap<String, u64>, key: &str, value: u64) {
     let slot = map.entry(key.to_string()).or_default();
     *slot = (*slot).max(value);
 }
 
+#[cfg(target_os = "linux")]
 fn merge_maps(dst: &mut BTreeMap<String, u64>, src: &BTreeMap<String, u64>) {
     for (key, value) in src {
         let slot = dst.entry(key.clone()).or_default();
@@ -778,6 +894,7 @@ fn merge_maps(dst: &mut BTreeMap<String, u64>, src: &BTreeMap<String, u64>) {
 /// Merge one fd's view of a client into the per-client record. The same client
 /// can be visible through several fds; the counters are identical, so `max` per
 /// engine keeps them from being counted twice.
+#[cfg(target_os = "linux")]
 fn merge_fdinfo(per_client: &mut HashMap<u64, FdInfo>, info: FdInfo) {
     let entry = per_client.entry(info.id).or_default();
     merge_maps(&mut entry.cycles, &info.cycles);
@@ -787,6 +904,7 @@ fn merge_fdinfo(per_client: &mut HashMap<u64, FdInfo>, info: FdInfo) {
     entry.shared = entry.shared.max(info.shared);
 }
 
+#[cfg(target_os = "linux")]
 pub fn gpu(pid: u32) -> Gpu {
     let mut out = Gpu::default();
     let Ok(rd) = fs::read_dir(format!("/proc/{pid}/fdinfo")) else {
@@ -905,6 +1023,14 @@ pub fn compositor() -> Option<Compositor> {
     socket_compositor().or_else(name_compositor)
 }
 
+/// True where per-client GPU counters can be read. Linux exposes them in
+/// `/proc/<pid>/fdinfo`; FreeBSD has no equivalent, so GPU time/cost is
+/// unavailable rather than zero.
+pub fn gpu_counters_available() -> bool {
+    cfg!(target_os = "linux")
+}
+
+#[cfg(target_os = "linux")]
 fn socket_inode() -> Option<u64> {
     let name = std::env::var("WAYLAND_DISPLAY").ok()?;
     let path = if name.starts_with('/') {
@@ -1005,6 +1131,7 @@ fn env_names(env: &str, desktop: &str) -> bool {
     })
 }
 
+#[cfg(target_os = "linux")]
 fn socket_compositor() -> Option<Compositor> {
     let inode = socket_inode()?;
     let needle = format!("socket:[{inode}]");
@@ -1215,6 +1342,7 @@ fn collect_files(dir: &Path, depth: u32, out: &mut Vec<(String, Vec<u8>)>) {
 }
 
 extern "C" {
+    #[cfg(target_os = "linux")]
     fn getuid() -> u32;
 }
 
@@ -1222,6 +1350,7 @@ extern "C" {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn stat_of_this_process_parses() {
         let s = stat(std::process::id()).expect("own stat");
@@ -1247,13 +1376,18 @@ mod tests {
 
     #[test]
     fn cpu_ns_is_at_least_the_busiest_thread() {
-        let tasks = tasks(std::process::id());
+        let pid = std::process::id();
+        let tasks = tasks(pid);
         let all: u64 = tasks.iter().map(|t| t.ns).sum();
         let busiest = tasks.first().map(|t| t.ns).unwrap_or(0);
         assert!(all >= busiest);
-        assert!(all > 0, "schedstat should be readable");
+        assert!(
+            all > 0,
+            "schedstat should be readable: pid {pid} tasks {tasks:?}"
+        );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn session_cgroups_exist_on_linux() {
         let dirs = session_cgroups();
@@ -1272,6 +1406,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn an_app_scope_resolves_to_the_user_manager() {
         // The cgroup of a terminal opened from GNOME Shell: no session scope,
@@ -1287,6 +1422,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_login_session_scope_resolves_to_itself() {
         let (dir, kind) = resolve_scope("/user.slice/user-1000.slice/session-2.scope", 1000);
@@ -1297,6 +1433,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_login_scope_and_the_user_manager_are_measured_together() {
         // labwc from logind, Noctalia from `noctalia.service`: measuring only
@@ -1314,6 +1451,7 @@ mod tests {
         assert!(cgroup_label_str(kind).contains("user manager"));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn one_scope_is_not_duplicated() {
         let (dirs, kind) = combine_scopes(
@@ -1336,6 +1474,7 @@ mod tests {
         assert_eq!(dirs.len(), 1);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_desktop_user_service_resolves_to_its_manager() {
         // GNOME Shell is a user service, so the compositor's own cgroup is not
@@ -1351,6 +1490,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_path_without_a_session_falls_back_to_the_user_slice() {
         let (dir, kind) = resolve_scope("/docker/abc123", 1000);
@@ -1359,6 +1499,7 @@ mod tests {
         assert!(!kind.exact());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn pids_in_cgroup_walks_child_cgroups() {
         // systemd keeps the session's processes in session.slice and app.slice,
@@ -1380,6 +1521,7 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn pids_in_the_measured_cgroups_include_this_process() {
         let pids = session_pids();
@@ -1394,6 +1536,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn memory_units_are_honoured() {
         assert_eq!(parse_bytes("126584 KiB"), Some(126_584 * 1024));
@@ -1403,6 +1546,7 @@ mod tests {
         assert_eq!(parse_num("2139146141780"), Some(2_139_146_141_780));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn fdinfo_reports_held_and_shared_without_double_counting() {
         // Real layout from an Xe GPU: total and resident describe the same
@@ -1428,11 +1572,13 @@ drm-total-cycles-rcs:\t2139146184137
         assert_eq!(info.total_cycles.get("rcs"), Some(&2_139_146_184_137));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn fdinfo_without_a_client_id_is_ignored() {
         assert!(parse_fdinfo("pos:\t0\nflags:\t02\n").is_none());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn gpu_engines_are_kept_separate() {
         // Real Xe layout: render, copy and video counters in one fd.
@@ -1453,6 +1599,7 @@ drm-engine-capacity-gfx:\t1
         assert_eq!(info.engine_ns.len(), 1, "engine capacity is not a duration");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn duplicate_fds_merge_per_client_with_max_not_sum() {
         let mut per_client = HashMap::new();
@@ -1539,6 +1686,7 @@ drm-engine-capacity-gfx:\t1
         assert!((c.busy_s - 0.5).abs() < 1e-9);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn process_wakeups_include_non_leader_threads() {
         let dir = std::env::temp_dir().join(format!(
@@ -1567,6 +1715,7 @@ drm-engine-capacity-gfx:\t1
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn status_parser_reads_both_switch_counters() {
         let s = "\

@@ -1,13 +1,22 @@
 //! Idle power, from RAPL (whole SoC / CPU package) and the battery gauge.
 //!
-//! RAPL energy counters are root-only on most distros, so reading them falls
-//! back to `sudo -n cat`: passwordless sudo is a no-op prompt-wise, and without
-//! it the power columns simply come out empty instead of wrong. Set
-//! `WG_BENCH_NO_SUDO=1` to keep the tool from escalating at all.
+//! On Linux, RAPL energy counters are root-only on most distros, so reading
+//! them falls back to `sudo -n cat`: passwordless sudo is a no-op prompt-wise,
+//! and without it the power columns simply come out empty instead of wrong.
+//! Set `WG_BENCH_NO_SUDO=1` to keep the tool from escalating at all.
+//!
+//! FreeBSD exposes no RAPL interface, so `psys`/`pkg` are always unavailable
+//! (`None`); battery draw comes from the ACPI `hw.acpi.battery.*` sysctls when a
+//! real battery is present and discharging.
 
+#[cfg(target_os = "linux")]
 use std::fs;
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(target_os = "linux")]
 use std::process::Command;
+#[cfg(target_os = "linux")]
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -44,6 +53,7 @@ impl Default for Sample {
 /// The timestamp is taken *after* the reads: a `sudo -n cat` fork can take tens
 /// of milliseconds, and dividing by a window that ends before that work biases
 /// the reported watts high.
+#[cfg(target_os = "linux")]
 pub fn sample() -> Sample {
     let (psys, pkg) = domains();
     let psys = psys.as_ref().and_then(|d| d.read());
@@ -52,6 +62,17 @@ pub fn sample() -> Sample {
         at: Instant::now(),
         psys,
         pkg,
+    }
+}
+
+/// FreeBSD exposes no RAPL powercap interface: both domains are reported as
+/// unavailable (`None`), never as zero watts.
+#[cfg(target_os = "freebsd")]
+pub fn sample() -> Sample {
+    Sample {
+        at: Instant::now(),
+        psys: None,
+        pkg: None,
     }
 }
 
@@ -77,11 +98,13 @@ pub fn delta(a: Sample, b: Sample) -> (Option<f64>, Option<f64>) {
     (watts(a.psys, b.psys), watts(a.pkg, b.pkg))
 }
 
+#[cfg(target_os = "linux")]
 struct Domain {
     energy: PathBuf,
     max: u64,
 }
 
+#[cfg(target_os = "linux")]
 impl Domain {
     fn read(&self) -> Option<Reading> {
         let uj = read_u64(&self.energy)?;
@@ -89,6 +112,7 @@ impl Domain {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn read_u64(path: &Path) -> Option<u64> {
     if let Ok(s) = fs::read_to_string(path) {
         return s.trim().parse().ok();
@@ -111,6 +135,7 @@ fn read_u64(path: &Path) -> Option<u64> {
 /// The psys and package-0 domains, found by name rather than by index: the
 /// numbering differs between platforms. Cached: the powercap tree does not
 /// change while the tool runs, and every sample used to re-read it.
+#[cfg(target_os = "linux")]
 fn domains() -> &'static (Option<Domain>, Option<Domain>) {
     static DOMAINS: OnceLock<(Option<Domain>, Option<Domain>)> = OnceLock::new();
     DOMAINS.get_or_init(|| {
@@ -150,6 +175,7 @@ fn domains() -> &'static (Option<Domain>, Option<Domain>) {
 /// `readdir` order is arbitrary. Prefer `BAT0`, then a gauge that actually has
 /// `power_now`, then the lowest name, so two machines with different enumera-
 /// order do not report different batteries.
+#[cfg(target_os = "linux")]
 pub fn battery() -> Option<(PathBuf, String)> {
     let mut batteries: Vec<(String, PathBuf)> = fs::read_dir("/sys/class/power_supply")
         .ok()?
@@ -174,10 +200,42 @@ pub fn battery() -> Option<(PathBuf, String)> {
     Some((dir, status))
 }
 
+/// Decode `hw.acpi.battery.state` bits. `ACPI_BATT_STAT_NOT_PRESENT` is the
+/// invalid+critical mask (0x7); a critically low battery that is still
+/// discharging (0x5) remains a real discharging battery.
+#[cfg(target_os = "freebsd")]
+fn acpi_battery_status(state: i64) -> Option<&'static str> {
+    if state < 0 || (state & 3) == 3 || state == 4 {
+        return None;
+    }
+    Some(if state & 1 != 0 {
+        "Discharging"
+    } else if state & 2 != 0 {
+        "Charging"
+    } else {
+        "Full"
+    })
+}
+
+#[cfg(target_os = "freebsd")]
+pub fn battery() -> Option<(PathBuf, String)> {
+    if crate::proc::sysctl_u64("hw.acpi.battery.units").unwrap_or(0) == 0 {
+        return None;
+    }
+    let state = crate::proc::sysctl_i64("hw.acpi.battery.state")?;
+    let life = crate::proc::sysctl_i64("hw.acpi.battery.life").unwrap_or(-1);
+    if life < 0 {
+        return None;
+    }
+    let status = acpi_battery_status(state)?;
+    Some((PathBuf::from("/dev/acpi"), status.to_string()))
+}
+
 /// Whether the two RAPL domains can be read at all, for `--check`.
 ///
 /// Cached per domain: the answer cannot change while the process runs, and on a
 /// root-only machine every call used to fork `sudo` twice.
+#[cfg(target_os = "linux")]
 pub fn readable() -> (bool, bool) {
     static PSYS: OnceLock<bool> = OnceLock::new();
     static PKG: OnceLock<bool> = OnceLock::new();
@@ -188,8 +246,15 @@ pub fn readable() -> (bool, bool) {
     )
 }
 
+/// FreeBSD has no RAPL powercap domains.
+#[cfg(target_os = "freebsd")]
+pub fn readable() -> (bool, bool) {
+    (false, false)
+}
+
 /// Battery draw in watts. `power_now` is only meaningful while discharging:
 /// many embedded controllers report charge power when plugged in.
+#[cfg(target_os = "linux")]
 pub fn battery_watts() -> Option<f64> {
     let (dir, status) = battery()?;
     if status != "Discharging" {
@@ -201,6 +266,17 @@ pub fn battery_watts() -> Option<f64> {
         .parse()
         .ok()?;
     Some(uw / 1e6)
+}
+
+/// FreeBSD ACPI battery rate is reported in mW, and only while discharging.
+#[cfg(target_os = "freebsd")]
+pub fn battery_watts() -> Option<f64> {
+    let (_, status) = battery()?;
+    if status != "Discharging" {
+        return None;
+    }
+    let mw = crate::proc::sysctl_i64("hw.acpi.battery.rate")?;
+    (mw > 0).then(|| mw as f64 / 1000.0)
 }
 
 #[cfg(test)]
@@ -271,5 +347,26 @@ mod tests {
             ..Default::default()
         };
         assert!(delta(a, bad).0.is_some());
+    }
+
+    #[cfg(target_os = "freebsd")]
+    #[test]
+    fn rapl_is_unavailable_not_zero_on_freebsd() {
+        assert_eq!(readable(), (false, false));
+        let s = sample();
+        assert!(s.psys.is_none());
+        assert!(s.pkg.is_none());
+    }
+
+    #[cfg(target_os = "freebsd")]
+    #[test]
+    fn acpi_battery_states_decode_and_not_present_is_none() {
+        assert_eq!(acpi_battery_status(7), None);
+        assert_eq!(acpi_battery_status(3), None);
+        assert_eq!(acpi_battery_status(-1), None);
+        assert_eq!(acpi_battery_status(1), Some("Discharging"));
+        assert_eq!(acpi_battery_status(5), Some("Discharging"));
+        assert_eq!(acpi_battery_status(2), Some("Charging"));
+        assert_eq!(acpi_battery_status(0), Some("Full"));
     }
 }

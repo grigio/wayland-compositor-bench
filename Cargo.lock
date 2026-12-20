@@ -746,10 +746,11 @@ dependencies = [
 
 [[package]]
 name = "wayland-compositor-bench"
-version = "0.6.3"
+version = "0.7.0"
 dependencies = [
  "glib",
  "gtk4",
+ "libc",
  "serde",
  "serde_json",
  "wayland-client",

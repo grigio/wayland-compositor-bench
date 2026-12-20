@@ -76,15 +76,23 @@ pub struct IdlePhase {
     pub measured_s: Option<f64>,
     /// how long it took the session to go quiet before sampling started
     pub settle_s: f64,
+    /// Linux: anon+shmem working set. FreeBSD: login-session RSS (`ki_rssize`
+    /// sum), the same value as `total_mib`.
     pub mem_mib: f64,
-    /// `memory.current`: working set plus page cache
+    /// Linux: `memory.current` (working set plus page cache). FreeBSD: login
+    /// session RSS, same as `mem_mib`.
     pub total_mib: f64,
     pub peak_mib: f64,
     pub peak_method: String,
+    /// Linux: `memory.stat` categories. FreeBSD: anon/shmem/file are
+    /// approximate shares of the session RSS from vmmap resident pages.
     pub anon_mib: f64,
     pub shmem_mib: f64,
     pub file_mib: f64,
-    pub kernel_mib: f64,
+    /// Linux: `memory.stat` kernel charge. `None`/null on FreeBSD, which has
+    /// no equivalent session kernel accounting.
+    pub kernel_mib: Option<f64>,
+    /// Linux: per-cgroup swap. FreeBSD: system-wide used swap.
     pub swap_mib: f64,
     pub procs: usize,
     pub cpu_pct: f64,
@@ -142,10 +150,12 @@ pub struct WindowsPhase {
     /// false when the delta is negative or the baseline drifted too much
     pub delta_valid: bool,
     /// GPU-accessible memory the benchmark's clients hold with the toplevels
-    /// open, from DRM fdinfo. Buffers are pooled, so there is no useful delta.
-    pub client_gpu_mib: f64,
-    /// GPU-accessible memory the compositor holds at the same moment
-    pub comp_gpu_mib: f64,
+    /// open, from Linux DRM fdinfo. Buffers are pooled, so there is no useful
+    /// delta. `None`/null when DRM client counters are unavailable.
+    pub client_gpu_mib: Option<f64>,
+    /// GPU-accessible memory the compositor holds at the same moment; `None`
+    /// when DRM client counters are unavailable.
+    pub comp_gpu_mib: Option<f64>,
     /// working set delta per extra toplevel; `None` when `delta_valid` is false
     pub per_window_mib: Option<f64>,
     /// signed share of the working set delta charged to the compositor's tree
@@ -328,8 +338,9 @@ pub struct Run {
     pub desktop_env: String,
     pub cgroup: String,
     pub cgroup_exact: bool,
-    /// `login-session`, `user-manager`, `login-session+user-manager` or
-    /// `user-slice`; empty in older files
+    /// Session scope kind: Linux `login-session`, `user-manager`,
+    /// `login-session+user-manager` or `user-slice`; FreeBSD `bsd-session`.
+    /// Empty in older files.
     pub cgroup_kind: String,
     /// `integrated` or `modular`; empty in older files
     pub stack_style: String,
@@ -651,9 +662,9 @@ fn cell(run: &Run, phase: &Phase, field: &str) -> Option<f64> {
                     p.per_window_mib?
                 }
                 "delta_mib" => p.delta_mib,
-                "client_gpu_mib" => p.client_gpu_mib,
+                "client_gpu_mib" => p.client_gpu_mib?,
                 "comp_delta_mib" => p.comp_delta_mib,
-                "comp_gpu_mib" => p.comp_gpu_mib,
+                "comp_gpu_mib" => p.comp_gpu_mib?,
                 "residual_mib" => p.residual_mib,
                 "post_close_drift_mib" => p.post_close_drift_mib?,
                 "extra" => f64::from(p.extra),
@@ -820,13 +831,15 @@ fn load(targets: &[PathBuf]) -> Result<(Labeled, usize), String> {
 }
 
 /// Scope kind for old files too. A v3 file written before the field existed
-/// still carries the cgroup path, which is enough to tell a login scope from
-/// the user manager.
+/// still carries the session path, which is enough to tell a Linux login scope
+/// from the user manager or a FreeBSD login session.
 fn cgroup_kind_of(run: &Run) -> &str {
     if !run.cgroup_kind.is_empty() {
         return &run.cgroup_kind;
     }
-    if run.cgroup.contains("user@") {
+    if run.cgroup.starts_with("FreeBSD session ") {
+        "bsd-session"
+    } else if run.cgroup.contains("user@") {
         "user-manager"
     } else if run.cgroup.contains("session-") {
         "login-session"
@@ -979,8 +992,8 @@ pub fn print(targets: &[PathBuf]) -> Result<(), String> {
             .collect();
         if kinds.len() > 1 && kinds.iter().any(|k| *k != kinds[0]) {
             warnings.push(format!(
-                "{label}: runs used different cgroup kinds ({}), so session totals are not the \
-                 same scope",
+                "{label}: runs used different session scope kinds ({}), so session totals are \
+                 not the same scope",
                 kinds.join(", ")
             ));
         }
@@ -1108,8 +1121,8 @@ pub fn print(targets: &[PathBuf]) -> Result<(), String> {
         "\ncomp ms/frame = compositor CPU time per presented frame (lower = leaner).\n\
          stack MiB/CPU = compositor plus the declared shell/panel processes; unrel CPU = the\n\
          rest of the session, excluding the stack and this benchmark.\n\
-         comp gpu = compositor GPU time per frame; client gpu = this benchmark's, both from DRM fdinfo (estimate, null without counters).\n\
-         RAM = anon+shmem working set: page cache follows what the session read, not what it costs.\n\
+         comp gpu = compositor GPU time per frame; client gpu = this benchmark's, both from DRM fdinfo on Linux (estimate, null without counters).\n\
+         RAM = session working set (Linux anon+shmem excluding page cache; FreeBSD login-session RSS).\n\
          panel % = delivered frames as a share of the panel refresh; drop/panel = frames missed\n\
          against that panel period. CPU@60Hz % = compositor CPU over the test, scaled from the\n\
          panel refresh to 60 Hz.\n\
@@ -1480,8 +1493,8 @@ pub fn compare(a: &str, b: &str, targets: &[PathBuf], strict: bool) -> Result<()
             let kb = cgroup_kind_of(y);
             if !ka.is_empty() && !kb.is_empty() && ka != kb {
                 warnings.push(format!(
-                    "cgroup kinds differ ({ka} vs {kb}): the two runs do not cover the same \
-                     session processes"
+                    "session scope kinds differ ({ka} vs {kb}): the two runs do not cover the \
+                     same session processes"
                 ));
             }
             let (sa, sb) = (x.stack_style.as_str(), y.stack_style.as_str());
@@ -1806,6 +1819,47 @@ mod tests {
         assert_eq!(back.label, "labwc");
         assert_eq!(back.idle.unwrap().mem_mib, 120.0);
         assert_eq!(back.render.unwrap().comp_ms_per_frame, 0.05);
+    }
+
+    #[test]
+    fn unavailable_linux_only_fields_serialize_as_null_not_zero() {
+        let r = Run {
+            idle: Some(IdlePhase {
+                kernel_mib: None,
+                ..Default::default()
+            }),
+            windows: Some(WindowsPhase {
+                client_gpu_mib: None,
+                comp_gpu_mib: None,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let v = serde_json::to_value(&r).unwrap();
+        assert!(v["idle"]["kernel_mib"].is_null());
+        assert!(v["windows"]["client_gpu_mib"].is_null());
+        assert!(v["windows"]["comp_gpu_mib"].is_null());
+        assert!(cell(&r, &WINDOWS, "client_gpu_mib").is_none());
+        assert!(cell(&r, &WINDOWS, "comp_gpu_mib").is_none());
+
+        let r = Run {
+            idle: Some(IdlePhase {
+                kernel_mib: Some(12.5),
+                ..Default::default()
+            }),
+            windows: Some(WindowsPhase {
+                client_gpu_mib: Some(3.0),
+                comp_gpu_mib: Some(4.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["idle"]["kernel_mib"].as_f64(), Some(12.5));
+        assert_eq!(v["windows"]["client_gpu_mib"].as_f64(), Some(3.0));
+        assert_eq!(v["windows"]["comp_gpu_mib"].as_f64(), Some(4.0));
+        assert_eq!(cell(&r, &WINDOWS, "client_gpu_mib"), Some(3.0));
+        assert_eq!(cell(&r, &WINDOWS, "comp_gpu_mib"), Some(4.0));
     }
 
     #[test]

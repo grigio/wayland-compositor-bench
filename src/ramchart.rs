@@ -6,9 +6,11 @@
 //! carries its share, so nothing has to be read off an axis.
 //!
 //! A snapshot taken once at launch, not a timeline: nothing here moves while the
-//! benchmark runs, which is the point. The bars are RSS from `/proc/<pid>/status`,
-//! readable for every process on the machine, unlike `smaps_rollup`; the number is
-//! "resident under this name", not "freed if it quit".
+//! benchmark runs, which is the point. The bars are process RSS from the
+//! platform's process interface (`/proc/<pid>/status` on Linux,
+//! `KERN_PROC_PROC` `ki_rssize` on FreeBSD), readable for every process on the
+//! machine, unlike PSS; the number is "resident under this name", not "freed if
+//! it quit".
 
 use std::cell::Cell;
 use std::rc::Rc;

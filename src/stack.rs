@@ -5,9 +5,10 @@
 //! separate shell such as Noctalia, Waybar or Quickshell. Measuring only the
 //! socket owner therefore compares an integrated desktop with a compositor
 //! core. This module finds the declared shell/panel/notification processes
-//! inside the measured session cgroups — the login scope plus the systemd user
-//! manager, because a panel started from a user unit lives in the latter — and
-//! measures them separately, so a run can report both scopes:
+//! inside the measured login session — Linux cgroup scopes (the login scope
+//! plus the systemd user manager, because a panel started from a user unit
+//! lives in the latter) or `KERN_PROC_SESSION` on FreeBSD — and measures them
+//! separately, so a run can report both scopes:
 //!
 //! - `core`: the compositor process tree only;
 //! - `stack`: the core plus the shell/panel/notification processes.

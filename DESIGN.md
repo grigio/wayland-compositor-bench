@@ -10,8 +10,10 @@ claim. For installation and usage see [README.md](README.md).
   to control and tells you nothing about the desktop you actually run.
 - **One binary.** No helper daemon and no runtime shell/Python layer, and no
   compositor patches.
-- **Traceable numbers.** Every measured value comes from `/proc`, the session's
-  cgroup v2 or sysfs, and every run records the context needed to interpret it.
+- **Traceable numbers.** Every measured value comes from a native platform
+  interface — `/proc`, the session's cgroup v2 or sysfs on Linux; `sysctl`,
+  `libprocstat`, `libkvm`, `libdrm` and ACPI on FreeBSD — and every run records
+  the context needed to interpret it.
 - **Honest uncertainty.** No single score, no silent zeros, and a confidence
   level derived from checks that are stored in the result.
 - **Comparable history.** One JSON writer and one reader, with a stable schema
@@ -26,20 +28,21 @@ to measure the cost of a real client (its own window) inside a real session.
 |---|---|
 | `src/main.rs` | GTK4 application, window layout, `--check`, live labels, results panels |
 | `src/bench.rs` | run sequence, settle logic, sampling, frame tests, checks, confidence |
-| `src/proc.rs` | `/proc`, cgroup, CPU, PSS, DRM fdinfo, compositor detection, versions, config hashes |
+| `src/proc.rs` | session scope, CPU, PSS, DRM fdinfo (Linux), compositor detection, versions, config hashes |
+| `src/proc/freebsd.rs` | FreeBSD backend: `KERN_PROC_SESSION`, `libprocstat` vmmap/PSS, swap, Wayland socket PCB lookup |
 | `src/access.rs` | pre-run access probe behind the placeholder warning: which sources work, and the fix |
 | `src/sysinfo.rs` | machine/display/power-supply information, contaminants, environment snapshot |
-| `src/power.rs` | RAPL domains, battery gauge, optional `sudo -n` fallback |
+| `src/power.rs` | RAPL domains (Linux), ACPI battery gauge, optional `sudo -n` fallback |
 | `src/wlscan.rs` | Wayland registry scan, blur capability probe, protocol tiers |
 | `src/report.rs` | JSON schema, saved-run loading, medians, `--report`, `--compare` |
 | `src/radar.rs` | six-axis post-run summary |
 | `src/cpuchart.rs` | CPU timeline strip under the radar |
-| `src/ramchart.rs` | `TOP RAM CONSUMERS` bar |
+| `src/ramchart.rs` | `TOP RAM CONSUMERS` bar (RSS grouped by process name) |
 | `src/cli.rs` | argument parsing, result labels and filename slugs |
 
 ## Run pipeline
 
-1. Resolve the session cgroups, the compositor process and the desktop identity.
+1. Resolve the session scope, the compositor process and the desktop identity.
 2. Collect the environment snapshot (CPU, GPU, memory, display, power profile,
    kernel, Mesa, compositor config hash).
 3. Scan the Wayland registry on a dedicated connection and probe blur support.
@@ -98,20 +101,35 @@ would double-count. The live panel and `--check` report the highest `avg10` of
 the measured cgroups, which is a floor for the desktop rather than a claim that
 one half is the whole.
 
+#### FreeBSD login session
+
+FreeBSD has no cgroups. The scope is the login session ID returned by
+`getsid(0)`: `KERN_PROC_SESSION` returns every process with `ki_sid` equal to
+it. The JSON records `cgroup_kind: "bsd-session"`, the printable path
+`FreeBSD session <sid>`, and `cgroup_exact: true`; `--check` labels it
+`FreeBSD login session (sid)`. `KERN_PROC_SESSION` without
+`KERN_PROC_INC_THREAD` returns one aggregate entry per process (resident pages
+and process-level rusage, including exited threads). Session RSS and session CPU
+both come from that pass; `KERN_PROC_INC_THREAD` is used only for the live
+per-thread task list behind thread shares.
+
 ### Compositor
 
 The compositor is the process that owns the **listening** `WAYLAND_DISPLAY`
 socket:
 
 1. Resolve the socket path (absolute, or `$XDG_RUNTIME_DIR/<name>`).
-2. Find its kernel inode in `/proc/net/unix`.
-3. Scan `/proc/*/fd` for `socket:[inode]`.
-4. Fall back to the oldest known compositor name inside the session cgroup.
+2. Linux: find its kernel inode in `/proc/net/unix`, then scan `/proc/*/fd`
+   for `socket:[inode]`.
+3. FreeBSD: find the listening PCB in `net.local.stream.pcblist` (honouring
+   `sockaddr_un.sun_len`), then scan processes with `procstat_getfiles` and
+   `procstat_get_socket_info` for the `sockstat` holding that PCB.
+4. Fall back to the oldest known compositor name inside the session scope.
 
 The fallback is recorded as `compositor_source: "comm"` and flagged, because a
 nested compositor or a multi-seat setup can make name matching pick the wrong
-process. Connected client sockets have different inodes, so the socket lookup is
-unique.
+process. Connected client sockets have different inodes/PCBs, so the socket
+lookup is unique.
 
 The process name and the implementation are separate concepts. `gnome-shell` is
 the process, Mutter is the implementation inside it, and GNOME is the desktop;
@@ -142,18 +160,36 @@ reported, but never used to name the run.
 
 ### Memory
 
-- **Working set** = `anon + shmem` from the `memory.stat` of each measured
-  cgroup, added together.
-  Page cache (`file`) is excluded because it follows what the session read, not
-  what the desktop costs.
-- **`memory.current`** is reported separately as the whole cgroup, cache
-  included. `kernel` and `swap` are informational fields.
-- **Peak RAM** is sampled every 25 ms from `memory.stat`, not taken from
-  `memory.peak`: the kernel high-water mark can only be reset by root, so it
-  would report "since login". The sampler takes the maximum of `anon + shmem`.
+- **Working set** on Linux = `anon + shmem` from the `memory.stat` of each
+  measured cgroup, added together. Page cache (`file`) is excluded because it
+  follows what the session read, not what the desktop costs.
+- **Working set** on FreeBSD = the login session's resident set, summed from
+  `ki_rssize` over `KERN_PROC_SESSION`; `total_mib` stores the same value.
+  FreeBSD has no cgroup `memory.stat`: the anon/shmem/file split is taken from
+  the proportions of `kve_resident` across the session's `kinfo_getvmmap`
+  mappings and scaled to the snapshot's `total_mib`, so the parts sum to the
+  authoritative RSS. `kernel_mib` is not measured and is written as `null`.
+- **`memory.current`** (Linux) is reported separately as the whole cgroup,
+  cache included. `kernel` and `swap` are informational fields. FreeBSD has
+  no per-session swap accounting, so `swap` is system-wide used swap from
+  `libkvm` (`kvm_getswapinfo`, falling back to `swapinfo -k`).
+- **Peak RAM** is sampled every 25 ms from `session_working_set_bytes()`, not
+  taken from the kernel high-water mark: Linux `memory.peak` can only be reset
+  by root, so it would report "since login". On FreeBSD the cheap sampler sums
+  `ki_rssize` from one `KERN_PROC_SESSION` sysctl without walking vmmap.
 - **Compositor memory (core)** is the PSS of the compositor process and all its
-  descendants, read from `smaps_rollup`. PSS avoids counting shared pages once
-  per process.
+  descendants. Linux reads exact per-page PSS from `smaps_rollup`. FreeBSD has
+  no mapcount: `kinfo_getvmmap` gives `kve_resident` per mapping and an object
+  `kve_ref_count`, so PSS groups resident pages by vnode `(fsid, fileid)`,
+  SysV shm key/sequence, POSIX shm path, or anonymous object handle and divides
+  each group by `ceil(max_ref / entries_in_this_process)` (at least 1).
+  Unidentifiable mappings count in full. Because `kve_resident` counts resident
+  pages in the mapping's backing objects (not just pages in the process pmap),
+  the result is scaled to the process's authoritative `ki_rssize`. This is an
+  approximation: object references include shadow/transient references, which
+  tends to under-count shared pages, while private anon mappings are not split.
+  Shared pages are therefore reported as approximate PSS, not as an exact
+  RSS-like total.
 - **Stack memory** adds the separate shell/panel/notification processes found by
   `stack::detect` (or named with `--stack`). A compositor whose shell lives in
   its own process reports `stack_style: "integrated"`; a compositor with a
@@ -178,17 +214,27 @@ reported, but never used to name the run.
   give back; this keeps its v3 meaning). `post_close_drift_mib` is the drift
   between the two post-close samples (the leak indicator). Neither is clamped:
   negative values mean the session shrank.
-- **GPU memory** is not part of the cgroup: dmabufs live in the driver. It is
-  read from DRM fdinfo and reported as a total for the clients and for the
+- **GPU memory** is not part of the cgroup: dmabufs live in the driver. Linux
+  reads it from DRM fdinfo and reports a total for the clients and for the
   compositor, never as a per-window number, because clients pool buffers.
+  FreeBSD has no DRM fdinfo client interface, so GPU memory fields are `null`.
 
 ### CPU
 
-- **Session CPU** comes from the cgroup's `cpu.stat` `usage_usec`.
-- **Compositor CPU** is the sum of `schedstat` nanoseconds over every thread in
-  `/proc/<pid>/task/*`. `schedstat` is used instead of `utime + stime` because
-  the latter is quantised to 10 ms ticks; a lean compositor at 120 Hz burns only
-  a few milliseconds per second, which is below tick resolution.
+- **Session CPU** on Linux comes from the cgroup's `cpu.stat` `usage_usec`; on
+  FreeBSD it is the sum of process-aggregate `ki_rusage` user+system time over
+  the login session (`KERN_PROC_SESSION` without `KERN_PROC_INC_THREAD`), in
+  microsecond resolution. The aggregate keeps time from threads that exited
+  during the window.
+- **Compositor CPU** on Linux is the sum of `schedstat` nanoseconds over every
+  thread in `/proc/<pid>/task/*`. `schedstat` is used instead of `utime + stime`
+  because the latter is quantised to 10 ms ticks; a lean compositor at 120 Hz
+  burns only a few milliseconds per second, which is below tick resolution. On
+  FreeBSD it is the process's aggregate `ki_rusage` microseconds from
+  `KERN_PROC_PID` (without `KERN_PROC_INC_THREAD`), scaled to nanoseconds.
+  `KERN_PROC_PID | KERN_PROC_INC_THREAD` still supplies the live per-thread
+  `Task` list for the thread breakdown; because the total includes exited
+  threads, thread shares can sum to less than 100 %.
 - **Other CPU** is session CPU minus the compositor process tree and the
   benchmark process, floored at zero. It keeps its v3 meaning: a separate shell
   counts as other.
@@ -207,8 +253,9 @@ reported, but never used to name the run.
   exceeds 5 % of one core and names the busiest processes from that same idle
   window.
 - **Wakeups/s** sums voluntary and non-voluntary context switches over every
-  `/proc/<pid>/task/*/status`, not just the thread-group leader, and divides by
-  the measured idle window.
+  thread (`ru_nvcsw + ru_nivcsw` from process-aggregate `ki_rusage` on
+  FreeBSD), not just the thread-group leader, and divides by the measured idle
+  window. The thread count comes from `ki_numthreads` on FreeBSD.
 - **Particularly busy threads** are reported as a share of the compositor's CPU,
   capped at the four busiest.
 
@@ -271,8 +318,10 @@ adds animated toplevels that repaint every frame. Frames are collected from GDK'
 
 ### GPU time
 
-DRM client counters are read from `/proc/<pid>/fdinfo` for the compositor and
-for the benchmark client. Values are deduplicated per `drm-client-id` with
+DRM client counters are read from `/proc/<pid>/fdinfo` on Linux for the
+compositor and for the benchmark client. FreeBSD has no equivalent interface:
+GPU time and GPU memory are reported as `null` (and the `GPU counters` check
+fails with an explicit platform reason), never as zero. Values are deduplicated per `drm-client-id` with
 `max` **per engine**, never summed across file descriptors: several file
 descriptors of one client report identical numbers. Between two samples, each
 engine is handled separately:
@@ -300,8 +349,14 @@ not zero. GPU memory uses `drm-total-*`/`drm-memory-*` for held buffers and
   file directly; if that fails and `WG_BENCH_NO_SUDO` is unset, it tries
   `sudo -n cat` (non-interactive, never prompts). Without either, power fields
   are `null`.
-- **Battery draw** is `power_now` and is only used while the battery reports
-  `Discharging`; many embedded controllers report charge power when plugged in.
+- **Battery draw** is `power_now` (Linux) or `hw.acpi.battery.rate` in mW
+  (FreeBSD) and is only used while the battery reports `Discharging`; many
+  embedded controllers report charge power when plugged in. ACPI state 7
+  (not present) and negative `life` mean there is no real battery, so FreeBSD
+  reports no battery rather than a fake 0 % / 0 W gauge.
+- **FreeBSD** exposes no RAPL/powercap, so `psys`/`pkg` are always `null` and
+  readability is `(false, false)`; `--check` says so instead of pointing at a
+  udev rule.
 - Power samples bracket only the sleep between the idle or frame snapshots, and
   watts are computed from the measured `Instant` difference, never from the
   requested CLI duration. A delta shorter than 0.5 s is rejected.
@@ -312,9 +367,10 @@ not zero. GPU memory uses `drm-total-*`/`drm-memory-*` for held buffers and
 
 ### Peaks and the CPU timeline
 
-A sampler thread wakes every 25 ms and reads the cgroup's `memory.stat` and
-`cpu.stat` directly. This keeps GTK's main loop from smoothing out spikes and
-avoids the root-only `memory.peak` reset. CPU points are emitted at most every
+A sampler thread wakes every 25 ms and reads the cheap session working set and
+CPU counters directly (Linux `memory.stat`/`cpu.stat`; FreeBSD one
+`KERN_PROC_SESSION` sysctl for RSS plus CPU). This keeps GTK's main loop from
+smoothing out spikes and avoids the root-only `memory.peak` reset. CPU points are emitted at most every
 100 ms; the timeline is capped at 12,000 points (about 20 minutes).
 
 The average CPU across the run weights each sample by the interval it measures:
@@ -350,20 +406,20 @@ detail.
 
 | check | what it proves |
 |---|---|
-| `session cgroup` | the measurement scope covers this desktop, not the user slice |
+| `session cgroup` (Linux) / `login session` (FreeBSD) | the measurement scope covers this desktop, not the user slice / another session |
 | `compositor process` | a compositor process was found |
 | `desktop identity` | `XDG_CURRENT_DESKTOP` agrees with the socket owner |
 | `display refresh` | refresh is known from EDID or the compositor |
-| `RAPL power` | at least one RAPL domain is readable |
+| `RAPL power` | at least one RAPL domain is readable (Linux; always fails on FreeBSD, informational) |
 | `battery discharging` | battery power is meaningful |
 | `clean session` | no process outside the declared stack holds 150 MiB or more |
 | `quiet cpu` | unrelated CPU stayed at or below 5 % of one core |
 | `presentation feedback` | frame timings came from `presentation_time` |
-| `GPU counters` | DRM fdinfo exposed usable counters |
+| `GPU counters` | DRM fdinfo exposed usable counters (Linux; always fails on FreeBSD, informational) |
 
 Confidence is derived, not estimated:
 
-- **low** when `session cgroup` or `compositor process` fails;
+- **low** when the session-scope or `compositor process` check fails;
 - **medium** when `presentation feedback`, `display refresh`, `clean session` or
   `quiet cpu` fails;
 - **high** otherwise.
@@ -375,13 +431,16 @@ battery or RAPL domain does not make CPU or frame numbers worse.
 
 The placeholder in the window runs the same source checks before the first
 benchmark, so a machine that cannot provide a metric says so instead of drawing
-a zero. It distinguishes a missing cgroup v2 mount (cgroup v1 distros), a
-cgroup v2 user-slice fallback, an unresolved compositor, an unreadable
-`smaps_rollup` or `schedstat` (`hidepid`, permissions), root-only RAPL, and
-missing PSI. The result is always shown: a green tick when every source is
-readable, otherwise a red cross with the metric, path or condition and a short
-fix, such as the RAPL udev rule or a cgroup v2 session scope. The probe is
-deferred until after the first frame because the RAPL check may fork `sudo -n`;
+a zero. On Linux it distinguishes a missing cgroup v2 mount (cgroup v1
+distros), a cgroup v2 user-slice fallback, an unresolved compositor, an
+unreadable `smaps_rollup` or `schedstat` (`hidepid`, permissions), root-only
+RAPL, and missing PSI. On FreeBSD it checks `KERN_PROC_SESSION` membership,
+`kinfo_getvmmap`, and per-thread `KERN_PROC_PID` task visibility for the
+compositor, and reports RAPL/PSI as unavailable Linux-only metrics without
+`/proc`, `/sys` or cgroup hints. The result is always shown: a green tick when every source is
+readable, otherwise a red cross with the metric, condition and a short fix,
+such as the RAPL udev rule or a cgroup v2 session scope. The probe is deferred
+until after the first frame because the Linux RAPL check may fork `sudo -n`;
 `--check` prints the same conditions from the terminal.
 
 ## Result schema
@@ -403,25 +462,29 @@ Top-level fields:
 | phases | `idle`, `windows`, `render`, `multi`, `peaks` |
 
 `cgroup_kind` is `login-session`, `user-manager`,
-`login-session+user-manager` or `user-slice`;
+`login-session+user-manager`, `user-slice` or FreeBSD `bsd-session`;
 `stack_style` is `integrated` or `modular`; `profile` is `native` or
 `reference`. An old v3 file has empty strings here, and `--report` reconstructs
-the cgroup kind from the stored cgroup path.
+the cgroup kind from the stored cgroup path (including a legacy
+`FreeBSD session <sid>` path).
 
 Numeric fields added after v3 are `Option`/`#[serde(default)]`, so an old file
 that never measured them loads as `null` and prints `-`, not `0`. This applies
 to `idle.other_cpu_pct`, `render.self_cpu_s`,
 `render.session_cpu_excl_self_s`, `windows.per_window_mib`, `idle.measured_s`,
 `render.measured_s`, and the `comp_gpu_ms_per_frame` /
-`app_gpu_ms_per_frame` split. `idle` also stores `stack_cpu_pct`,
-`unrelated_cpu_pct`, `stack_pss_mib`, `stack_wakeups_per_s`, `self_pss_mib`,
-`mem_excl_self_mib`, plus `stack_declared` and a `stack_processes` list of
-`{pid, name, pss_mib, cpu_pct}`. `render`/`multi` store `workload_hz`,
-`pacing_vs_panel`, `dropped_vs_panel`, `p95_over_panel`, `comp_cpu_pct_load`
-and `comp_cpu_pct_at_60hz`. `windows` also stores optional
-`baseline_drift_mib` and `post_close_drift_mib`, `delta_valid`, and the signed
-`delta_mib`; `residual_mib` keeps its v3 meaning. `features` stores `stale` and
-per-item `{name, label, tier, version, since, stale}`.
+`app_gpu_ms_per_frame` split. `idle.kernel_mib`, `windows.client_gpu_mib` and
+`windows.comp_gpu_mib` are `Option` so FreeBSD writes `null` for these
+Linux-only measurements while Linux keeps its numeric values. `idle` also
+stores `stack_cpu_pct`, `unrelated_cpu_pct`, `stack_pss_mib`,
+`stack_wakeups_per_s`, `self_pss_mib`, `mem_excl_self_mib`, plus
+`stack_declared` and a `stack_processes` list of `{pid, name, pss_mib,
+cpu_pct}`. `render`/`multi` store `workload_hz`, `pacing_vs_panel`,
+`dropped_vs_panel`, `p95_over_panel`, `comp_cpu_pct_load` and
+`comp_cpu_pct_at_60hz`. `windows` also stores optional `baseline_drift_mib`
+and `post_close_drift_mib`, `delta_valid`, and the signed `delta_mib`;
+`residual_mib` keeps its v3 meaning. `features` stores `stale` and per-item
+`{name, label, tier, version, since, stale}`.
 
 `env` carries CPU and GPU identity, cores/threads, Mesa and kernel versions,
 display connector/mode/refresh/scale/output count/brightness, power profile,
@@ -460,7 +523,8 @@ the same run on both sides.
   `--compare` prints `not measured` for that row and an absolute delta with
   `n/a` when the baseline median is zero, rather than a fabricated `+0 %`.
 - **Context warnings.** `--report` warns when a label mixes displays, config
-  hashes, blur states, cgroup kinds, stack styles, workload profiles,
+  hashes, blur states, session-scope kinds (`cgroup_kind`, including
+  `bsd-session`), stack styles, workload profiles,
   user-slice scopes, contaminated sessions, compositor fallback resolution or a
   stale desktop environment. `--compare` additionally warns on different power
   settings and presentation-feedback sources. It also prints the failing checks
@@ -483,8 +547,10 @@ The window is a GTK4 application with a transparent, blurred card. Its layout
 follows the measurement:
 
 - **Live system panel:** session identity and hardware, with CPU and RAM
-  refreshed every second from cheap cgroup files; PSS, GPU memory, pressure and
-  package temperature refresh every fifth tick.
+  refreshed every second from cheap session counters (Linux cgroup files;
+  FreeBSD `KERN_PROC_SESSION`); PSS, GPU memory, pressure and package
+  temperature refresh every fifth tick. Linux-only fields (RAPL, PSI, fdinfo
+  GPU counters) show explicit `n/a`/`unavailable` labels on FreeBSD.
 - **Six-axis radar:** pacing against the panel refresh (one surface and the
   multi-surface load case), render cost (compositor CPU scaled to a common
   60 Hz panel), **stack** PSS and idle CPU, and protocol coverage.
@@ -508,8 +574,9 @@ follows the measurement:
   phase boundaries, so a spike while windows opened is visible instead of folded
   into one number.
 - **`TOP RAM CONSUMERS`:** a snapshot taken when the window opens, so a run never
-  moves it. RSS is grouped by process name from `/proc/<pid>/status`, turning a
-  dozen WebKit children into one stripe. Clicking a stripe highlights it.
+  moves it. RSS is grouped by process name from `/proc/<pid>/status` on Linux or
+  `KERN_PROC_PROC` `ki_rssize` on FreeBSD, turning a dozen WebKit children into
+  one stripe. Clicking a stripe highlights it.
 - **Protocol list:** every global with its version, always visible, with the
   scored coverage summary above it.
 - **Blur chip:** reports and toggles `ext-background-effect-v1` support.
@@ -537,13 +604,15 @@ cost visible.
 
 - Rust 2021, MSRV **1.92** (`rust-version` in `Cargo.toml`); GTK 4.16+ is needed
   because the CSS uses `backdrop-filter`.
-- Dependencies: `gtk4` (`gtk` 0.11), `glib`, `serde`, `serde_json`,
-  `wayland-client` 0.31, `wayland-protocols` 0.32.
+- Dependencies: `gtk4` (`gtk` 0.11), `glib`, `libc`, `serde`, `serde_json`,
+  `wayland-client` 0.31, `wayland-protocols` 0.32. On FreeBSD the binary also
+  links `libprocstat` and `libdrm` from `/usr/local/lib`.
 - Release profile: `opt-level = 2`, binary stripped.
 - CI checks formatting, runs Clippy with `-D warnings`, runs tests, builds the
-  release binary, verifies the declared MSRV, runs `cargo audit`, builds the Arch
-  package and the Debian 13 package, and publishes the binary, packages, source
-  tarball and `SHA256SUMS` on tagged releases.
+  release binary, lints, tests and builds on FreeBSD 15, verifies the declared
+  MSRV, runs `cargo audit`, builds the Arch package and the Debian 13 package,
+  and publishes the binary, packages, source tarball and `SHA256SUMS` on tagged
+  releases.
 - `Cargo.toml` is the source of truth for the version; CI checks that
   `PKGBUILD`, `Cargo.lock` and the tag agree.
 - Packaging installs `/usr/bin/wayland-compositor-bench`, a `.desktop` launcher

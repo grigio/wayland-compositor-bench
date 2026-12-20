@@ -4,7 +4,44 @@ All notable changes to this project. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.7.0] — 2026-12-20
+
+### Added
+
+- **Native FreeBSD 16 support.** The measurement backend now uses FreeBSD
+  interfaces directly — `sysctl`, `KERN_PROC_SESSION`, `libprocstat`,
+  `kinfo_getvmmap`, `libkvm`, `libdrm` and ACPI — instead of `/proc` or `/sys`.
+  Linux behavior and the v3 JSON schema are unchanged.
+- FreeBSD session scope: processes with `ki_sid == getsid(0)` are measured as
+  `cgroup_kind: "bsd-session"` (`FreeBSD session <sid>`), with session RSS from
+  `ki_rssize` and session/compositor CPU and wakeups from process-aggregate
+  `ki_rusage` (`ru_nvcsw + ru_nivcsw` for wakeups), so threads that exit during
+  a window remain accounted for; per-thread entries supply the thread
+  breakdown.
+- FreeBSD display, GPU and system info via `libdrm` connectors/modes/EDID,
+  `/dev/backlight` ioctl, `hw.dri.*`/`dev.drm.*` sysctls, CPU frequency and
+  thermal sysctls, Mesa detection through mapped paths, and ACPI battery
+  status/rate when a real battery is discharging.
+- FreeBSD compositor lookup matches the `WAYLAND_DISPLAY` listening PCB in
+  `net.local.stream.pcblist` against sockets held by session processes via
+  `procstat_getfiles`/`procstat_get_socket_info`, honouring
+  `sockaddr_un.sun_len`.
+- CI builds and tests on FreeBSD with `gtk4`, `libdrm` and `pkgconf`.
+
+### Changed
+
+- On FreeBSD, session memory is the login-session RSS (`ki_rssize`); the
+  anon/shmem/file split is a vmmap proportion scaled to that total, and
+  compositor PSS is an approximation from `kinfo_getvmmap` object references
+  (documented in DESIGN.md). System swap is reported system-wide from
+  `libkvm`/`swapinfo`.
+- Linux-only metrics are reported as unavailable on FreeBSD, never as false
+  zeros: RAPL and PSI are `null`, DRM fdinfo GPU time/memory are `null`, and
+  `idle.kernel_mib` is serialized as `null` (`Option`; Linux keeps numeric
+  values). `--check`, the live window and the access probe use
+  platform-specific wording instead of Linux paths or udev/cgroup hints.
+- FreeBSD DRM queries open `/dev/dri/card*` read-only, skip EDID property reads
+  for disconnected outputs, and reuse one walk for display/refresh detection.
 
 ## [0.6.3] — 2026-11-19
 

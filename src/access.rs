@@ -1,10 +1,13 @@
 //! Pre-run access probe: which measurements this machine can actually provide.
 //!
 //! The placeholder in the window lists the failures before the first run, so a
-//! cgroup v1 distro, a root-only RAPL or a `hidepid` `/proc` mount does not turn
-//! into a radar full of zeros. `--check` prints the same conditions in more
-//! detail; this module only answers "what will be missing, and why".
+//! cgroup v1 distro or a `hidepid` `/proc` mount on Linux, a restricted
+//! `kinfo_getvmmap` on FreeBSD, or a metric that is simply not exposed on the
+//! platform (RAPL, PSI) does not turn into a radar full of zeros. `--check`
+//! prints the same conditions in more detail; this module only answers "what
+//! will be missing, and why".
 
+#[cfg(target_os = "linux")]
 use std::path::Path;
 
 use crate::{power, proc, sysinfo};
@@ -12,24 +15,27 @@ use crate::{power, proc, sysinfo};
 /// Why an issue is here, so `--check` and tests can tell the families apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
-    /// No cgroup v2 counters at all: cgroup v1 or a missing mount.
+    /// No session counters: Linux cgroup v2 is missing or unreadable, or the
+    /// FreeBSD login session could not be enumerated.
     SessionCgroup,
     /// cgroup v2 exists but is the user slice, not the session scope.
+    #[cfg(target_os = "linux")]
     SessionCgroupApprox,
     /// No process owns the Wayland socket.
     Compositor,
-    /// `smaps_rollup` is unreadable, so PSS reads 0.
+    /// The compositor's mapped memory is unreadable, so PSS reads 0.
     CompositorRam,
-    /// `/proc/<pid>/task` or `schedstat` is unreadable.
+    /// The compositor's per-thread CPU counters are unreadable.
     CompositorCpu,
-    /// RAPL energy counters are missing or root-only.
+    /// RAPL energy counters are missing, root-only (Linux) or not exposed.
     Rapl,
-    /// `cpu.pressure` / `memory.pressure` are missing.
+    /// PSI pressure files are missing (Linux) or not exposed (FreeBSD).
     Psi,
 }
 
 #[derive(Clone, Debug)]
 pub struct Issue {
+    #[cfg_attr(target_os = "freebsd", allow(dead_code))]
     pub kind: Kind,
     /// The metric family, e.g. "session RAM/CPU".
     pub metric: &'static str,
@@ -44,6 +50,18 @@ pub struct Issue {
 /// Cheap except for `power::readable()`, which may fork `sudo -n` once. Call it
 /// after the window is up, not on the activation path.
 pub fn probe(comp: Option<&proc::Compositor>) -> Vec<Issue> {
+    #[cfg(target_os = "linux")]
+    {
+        probe_linux(comp)
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        probe_freebsd(comp)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_linux(comp: Option<&proc::Compositor>) -> Vec<Issue> {
     let mut out = Vec::new();
     let cgs = proc::session_cgroups();
     let paths = proc::cgroup_paths();
@@ -183,6 +201,87 @@ pub fn probe(comp: Option<&proc::Compositor>) -> Vec<Issue> {
     out
 }
 
+/// FreeBSD diagnostics use native interfaces and state Linux-only metrics as
+/// unavailable instead of pointing at `/proc`, `/sys` or a cgroup mount.
+#[cfg(target_os = "freebsd")]
+fn probe_freebsd(comp: Option<&proc::Compositor>) -> Vec<Issue> {
+    let mut out = Vec::new();
+
+    // ------------------------------------------------------ login session ---
+    let pids = proc::session_pids();
+    if !pids.contains(&std::process::id()) {
+        out.push(Issue {
+            kind: Kind::SessionCgroup,
+            metric: "session RAM/CPU",
+            detail: format!(
+                "KERN_PROC_SESSION returned no processes for {}",
+                proc::cgroup_paths()
+            ),
+            fix: "check kern.proc permissions; the session is identified by KERN_PROC_SESSION",
+        });
+    }
+
+    // ---------------------------------------------------------- compositor --
+    match comp {
+        None => out.push(Issue {
+            kind: Kind::Compositor,
+            metric: "compositor RAM/CPU",
+            detail: format!(
+                "no process owns the WAYLAND_DISPLAY socket ({})",
+                std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "unset".into())
+            ),
+            fix: "run inside the compositor session, or point WAYLAND_DISPLAY at its socket",
+        }),
+        Some(c) => {
+            if proc::pss_kb(c.pid) == 0 {
+                out.push(Issue {
+                    kind: Kind::CompositorRam,
+                    metric: "compositor RAM",
+                    detail: format!(
+                        "kinfo_getvmmap for pid {} is unreadable (permissions or process exited)",
+                        c.pid
+                    ),
+                    fix: "run as the compositor's user and check kern.proc.vmmap visibility",
+                });
+            }
+            if proc::tasks(c.pid).is_empty() {
+                out.push(Issue {
+                    kind: Kind::CompositorCpu,
+                    metric: "compositor CPU",
+                    detail: format!("per-thread KERN_PROC_PID for pid {} is unreadable", c.pid),
+                    fix: "run as the compositor's user and check process visibility",
+                });
+            }
+        }
+    }
+
+    // ----------------------------------------------------------- RAPL power --
+    let (psys, pkg) = power::readable();
+    if !psys && !pkg {
+        out.push(Issue {
+            kind: Kind::Rapl,
+            metric: "idle power",
+            detail: "RAPL energy counters are unavailable on FreeBSD (Linux powercap only)"
+                .to_string(),
+            fix: "use battery draw while discharging; RAPL is not exposed on FreeBSD",
+        });
+    }
+
+    // -------------------------------------------------------------- pressure --
+    let has_psi =
+        sysinfo::psi_max("cpu.pressure").is_some() && sysinfo::psi_max("memory.pressure").is_some();
+    if !has_psi {
+        out.push(Issue {
+            kind: Kind::Psi,
+            metric: "pressure stalls",
+            detail: "PSI (cpu.pressure / memory.pressure) is unavailable on FreeBSD".to_string(),
+            fix: "pressure stalls are Linux-only; the metric is reported as null",
+        });
+    }
+
+    out
+}
+
 /// Pango markup for the placeholder. A clean probe gets a green tick; failures
 /// get a red cross and are listed with their detail and fix. At most
 /// [`MAX_SHOWN`] issues are listed; the rest collapse into a count so the small
@@ -239,6 +338,21 @@ mod tests {
             assert!(!issue.metric.is_empty());
             assert!(!issue.detail.is_empty());
             assert!(!issue.fix.is_empty());
+        }
+    }
+
+    #[cfg(target_os = "freebsd")]
+    #[test]
+    fn freebsd_probe_explains_linux_only_metrics_without_proc_hints() {
+        let issues = probe(proc::compositor().as_ref());
+        assert!(issues.iter().any(|i| i.kind == Kind::Rapl));
+        assert!(issues.iter().any(|i| i.kind == Kind::Psi));
+        for i in &issues {
+            let text = format!("{} {} {}", i.metric, i.detail, i.fix);
+            assert!(
+                !text.contains("/proc") && !text.contains("/sys/") && !text.contains("root-only"),
+                "FreeBSD issue has a Linux hint: {text}"
+            );
         }
     }
 
